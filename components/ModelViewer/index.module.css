@@ -1,0 +1,38 @@
+.viewer {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  touch-action: none;
+  /* the home page's backdrop */
+  background: #d4dbe1 url('/bg.jpg') center / cover no-repeat;
+}
+
+.canvas {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.9s ease-out;
+  /* sets the white synth apart from the white mountain: a bright halo hugging its outline, and a wide, soft
+     blue shade beyond it. Both follow the silhouette, since the canvas is clear where the synth is not. */
+  filter: drop-shadow(0 0 14px rgba(255, 255, 255, 0.9)) drop-shadow(0 0 70px rgba(18, 74, 116, 0.55));
+}
+
+.canvas.shown {
+  opacity: 1;
+}
+
+.canvas canvas {
+  display: block;
+  cursor: grab;
+}
+
+.status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  color: #2b4a5e;
+  pointer-events: none;
+  top: 50%;
+  transform: translateY(-50%);
+}

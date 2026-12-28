@@ -1,0 +1,776 @@
+'use client'
+
+import { useEffect, useRef, useState } from 'react'
+import * as THREE from 'three'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import styles from './index.module.css'
+
+// Everything in public/model/ is written by one command from the product-render scene:
+//   design/renders/source/build_scene.py <data dir> <out dir> --gltf public/model/l-amb.glb
+// The model carries what this file needs to know about it as custom properties (userData): 'line' on the knob
+// materials, 'print' / 'mask' / 'ao' on the printed ones, 'grain' (powder coat strength), 'shade', 'thickness'
+// and 'tint' (frosted plastic) where they apply; on every panel part its kind, and px / py (plate mm), which
+// nothing here reads yet: they are for binding the controls to the synth.
+
+const ENV_INTENSITY = 0.3
+const FILL_INTENSITY = 0.9
+const FILL_TINT = [0.94, 0.97, 1.0] as const
+// Bare metal shows almost nothing but its reflections, and the scene-wide environment is kept low to leave room
+// for the key light: metals get the same studio at this higher level, so nuts and screws read as bright metal.
+const METAL_ENV_INTENSITY = 1.0
+
+// the key soft box as a grid of shadow-casting lights: more lights and a wider spread give a softer penumbra
+const KEY_INTENSITY = 2.3
+const KEY_GRID = 3
+const KEY_SPREAD = 0.2 // m, half-width of the grid
+const KEY_POS = [-0.75, 0.95, 0.55] as const
+const KEY_TINT = [1.0, 0.97, 0.94] as const
+
+// While the view is moving, frames are drawn at this pixel ratio at most; the full one comes back when it rests.
+const MOVING_PIXEL_RATIO = 1.25
+const REST_DELAY = 180 // ms without a change before the full-resolution frame
+
+// the opening view = the render's hero shot (28 degrees left of front, 45 degrees up)
+const OPENING_DISTANCE = 1.08
+const OPENING_POLAR = THREE.MathUtils.degToRad(45)
+const OPENING_AZIMUTH = THREE.MathUtils.degToRad(-28)
+const MIN_DISTANCE = 0.3
+const MAX_DISTANCE = 2.4
+
+// The entrance: the synth rises into place while the view swings round to the opening angle and closes in.
+const INTRO_MS = 2200
+const INTRO_DONE = 0.85 // of the run: by then less than a thousandth of the move is left, so it ends there
+const INTRO_TURN = THREE.MathUtils.degToRad(-100) // extra azimuth at the start
+const INTRO_TILT = THREE.MathUtils.degToRad(22) // extra polar angle at the start: seen from lower down
+const INTRO_PULL_BACK = 0.45 // extra distance at the start, as a fraction
+const INTRO_DROP = 0.09 // m below its place at the start
+
+const GRAIN_TILE = 18 // mm of surface one repeat of the grain texture covers
+
+// ---------------------------------------------------------------- panel controls
+const KNOB_SWEEP = THREE.MathUtils.degToRad(300)
+const BUTTON_TRAVEL = -1.1 // mm, a latched button
+const Y_AXIS = new THREE.Vector3(0, 1, 0)
+/** the turn about the part's own axis, straight from the quaternion (an Euler angle folds over past 90 degrees) */
+const yaw = (o: THREE.Object3D) => 2 * Math.atan2(o.quaternion.y, o.quaternion.w)
+
+/** how one kind of panel part shows a value: knobs 0..1 across their sweep, switches 0 or 1 */
+type ControlKind = {
+  drag: boolean
+  cursor: string
+  read: (o: THREE.Object3D) => number
+  write: (o: THREE.Object3D, v: number) => void
+}
+const TURN: ControlKind = {
+  drag: true,
+  cursor: 'ns-resize',
+  read: (o) => 0.5 - yaw(o) / KNOB_SWEEP,
+  write: (o, v) => o.quaternion.setFromAxisAngle(Y_AXIS, (0.5 - v) * KNOB_SWEEP),
+}
+const BUTTON: ControlKind = {
+  drag: false,
+  cursor: 'pointer',
+  read: (o) => +(o.position.y < BUTTON_TRAVEL / 2),
+  write: (o, v) => (o.position.y = v ? BUTTON_TRAVEL : 0),
+}
+const ROCKER: ControlKind = {
+  drag: false,
+  cursor: 'pointer',
+  read: (o) => +(o.rotation.x > 0),
+  write: (o, v) => (o.rotation.x = (v ? 1 : -1) * Math.abs(o.rotation.x)), // keeps the throw it was modelled with
+}
+// The sequence switch: 8 positions 45 degrees apart with end stops, as printed round it. Clockwise from lower
+// left: UP, UP/DN, DOWN, RAND, WALK, +2-1, -3+5, ? - so position 0 is 135 degrees anticlockwise of straight up.
+const ROTARY_POSITIONS = 8
+const ROTARY_STEP = THREE.MathUtils.degToRad(45)
+const ROTARY_FIRST = THREE.MathUtils.degToRad(135)
+const ROTARY: ControlKind = {
+  drag: true,
+  cursor: TURN.cursor,
+  read: (o) =>
+    THREE.MathUtils.euclideanModulo(Math.round((ROTARY_FIRST - yaw(o)) / ROTARY_STEP), ROTARY_POSITIONS) /
+    (ROTARY_POSITIONS - 1),
+  write: (o, v) => {
+    const position = Math.round(THREE.MathUtils.clamp(v, 0, 1) * (ROTARY_POSITIONS - 1))
+    o.quaternion.setFromAxisAngle(Y_AXIS, ROTARY_FIRST - position * ROTARY_STEP)
+  },
+}
+
+const CONTROL_KINDS: Record<string, ControlKind> = {
+  knob: TURN,
+  knob_p: TURN,
+  knob_g: TURN,
+  shaft: TURN,
+  rotary: ROTARY,
+  button: BUTTON,
+  button_r: BUTTON,
+  rocker: ROCKER,
+}
+/** momentary: in only while held (SHIFT, CONTROL up / down); the other push buttons latch */
+type Control = { kind: ControlKind; object: THREE.Object3D; value: number; momentary: boolean }
+
+// ---------------------------------------------------------------- shader parts
+type Edit = (src: string) => string
+const after =
+  (chunk: string, code: string): Edit =>
+  (s) =>
+    s.replace(`#include <${chunk}>`, `#include <${chunk}>\n${code}`)
+const before =
+  (chunk: string, code: string): Edit =>
+  (s) =>
+    s.replace(`#include <${chunk}>`, `${code}\n#include <${chunk}>`)
+const instead =
+  (chunk: string, code: string): Edit =>
+  (s) =>
+    s.replace(`#include <${chunk}>`, code)
+type ShaderPart = { key: string; uniforms?: Record<string, { value: unknown }>; vertex?: Edit[]; fragment?: Edit[] }
+
+/** extend a built-in material's shader with the given parts, in order; marks it userData.patched */
+function patch(mat: THREE.Material, ...parts: ShaderPart[]) {
+  mat.userData.patched = true
+  mat.onBeforeCompile = (shader) => {
+    for (const p of parts) {
+      Object.assign(shader.uniforms, p.uniforms)
+      for (const e of p.vertex ?? []) shader.vertexShader = e(shader.vertexShader)
+      for (const e of p.fragment ?? []) shader.fragmentShader = e(shader.fragmentShader)
+    }
+  }
+  mat.customProgramCacheKey = () => parts.map((p) => p.key).join('|')
+}
+
+const OBJECT_VARYINGS = 'varying vec3 vObjPos;\nvarying vec3 vObjNormal;'
+/** position and normal in the part's own space (mm). The export turns Blender's (x, y, z) into (x, z, -y). */
+const OBJECT_SPACE: ShaderPart = {
+  key: 'obj',
+  vertex: [after('common', OBJECT_VARYINGS), after('begin_vertex', 'vObjPos = position;\nvObjNormal = normal;')],
+  fragment: [after('common', OBJECT_VARYINGS)],
+}
+
+/** pointer line painted on a knob: |x| < halfW, toward the back of y > yMin, above z > zMin (Blender axes) */
+function pointerLine([r, g, b, halfW, yMin, zMin]: number[]): ShaderPart {
+  return {
+    key: `line-${halfW}-${yMin}-${zMin}`,
+    uniforms: { uLine: { value: new THREE.Color().setRGB(r, g, b) } },
+    fragment: [
+      after('common', 'uniform vec3 uLine;\nfloat lineMask = 0.0;'),
+      after(
+        'color_fragment',
+        `{
+          float w = fwidth(vObjPos.x);
+          lineMask = 1.0 - smoothstep(${halfW.toFixed(3)} - w, ${halfW.toFixed(3)} + w, abs(vObjPos.x));
+          lineMask *= step(${yMin.toFixed(3)}, -vObjPos.z) * step(${zMin.toFixed(3)}, vObjPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uLine, lineMask);
+        }`
+      ),
+      // on a translucent part the painted line itself stays opaque...
+      after('lights_physical_fragment', '#ifdef USE_TRANSMISSION\n material.transmission *= 1.0 - lineMask;\n#endif'),
+      // ...and plain paint, whatever the light on it, so it reads against the frosted body
+      before(
+        'opaque_fragment',
+        '#ifdef USE_TRANSMISSION\n outgoingLight = mix(outgoingLight, uLine, lineMask);\n#endif'
+      ),
+    ],
+  }
+}
+
+/** powder coat: tilt the shading normal by a fine grain, projected along the three object axes (the case has no UVs) */
+function grain(strength: number): ShaderPart {
+  return {
+    key: `grain-${strength}`,
+    uniforms: { uGrain: { value: powderGrain() } },
+    fragment: [
+      after('common', 'uniform sampler2D uGrain;\nuniform mat3 normalMatrix;'),
+      after(
+        'normal_fragment_maps',
+        `{
+          vec3 pn = normalize(vObjNormal);
+          vec3 w = pn * pn;
+          vec3 q = vObjPos / ${GRAIN_TILE.toFixed(1)};
+          vec2 gx = texture2D(uGrain, q.yz).rg - 0.5;
+          vec2 gy = texture2D(uGrain, q.xz).rg - 0.5;
+          vec2 gz = texture2D(uGrain, q.xy).rg - 0.5;
+          vec3 tilt = w.x * vec3(0.0, gx) + w.y * vec3(gy.x, 0.0, gy.y) + w.z * vec3(gz, 0.0);
+          normal = normalize(normalMatrix * (pn + ${strength.toFixed(2)} * tilt)) * faceDirection;
+        }`
+      ),
+    ],
+  }
+}
+
+/** the artwork: the material's map slot holds a mask, and the surface takes the print colour where it is white */
+function print(color: number[]): ShaderPart {
+  return {
+    key: 'print',
+    uniforms: { uPrint: { value: new THREE.Color().setRGB(color[0], color[1], color[2]) } },
+    fragment: [
+      after('common', 'uniform vec3 uPrint;'),
+      instead(
+        'map_fragment',
+        // a straight ramp, not a threshold: fine lines keep their weight when the mask is minified
+        'diffuseColor.rgb = mix(diffuseColor.rgb, uPrint, clamp(texture2D(map, vMapUv).r * 1.6 - 0.1, 0.0, 1.0));\n' +
+          // the baked occlusion also takes a little off the direct light, so the hardware sits in a pool of shade
+          '#ifdef USE_AOMAP\n diffuseColor.rgb *= mix(1.0, texture2D(aoMap, vAoMapUv).r, 0.45);\n#endif'
+      ),
+    ],
+  }
+}
+
+/** rocker switches: shade deepening toward the panel and into the centre crease, so the two facets read as a form */
+const SHADES: Record<string, ShaderPart> = {}
+SHADES.rocker = {
+  key: 'rocker',
+  fragment: [
+    after(
+      'color_fragment',
+      `{
+        float rise = smoothstep(-2.0, 4.2, vObjPos.y);                 // 0 at the panel, 1 at the paddle tips
+        float crease = 1.0 - smoothstep(0.0, 3.5, abs(vObjPos.z));     // 1 along the fold between the two facets
+        diffuseColor.rgb *= mix(0.72, 1.0, rise) * (1.0 - 0.14 * crease);
+      }`
+    ),
+  ],
+}
+
+/** tileable slope map (dh/du, dh/dv in R and G) of a fine orange-peel surface, for the powder coat */
+let grainTexture: THREE.DataTexture | null = null
+function powderGrain() {
+  if (grainTexture) return grainTexture
+  const N = 256
+  let seed = 11
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296) * 2 - 1
+  // wrap-around box blur, three passes each way (close to a gaussian, and it keeps the texture tileable),
+  // as a running sum along each row or column
+  const blur = (src: Float32Array, r: number) => {
+    let a = src
+    for (let pass = 0; pass < 3; pass++) {
+      for (const [step, line] of [
+        [1, N],
+        [N, 1],
+      ]) {
+        const b = new Float32Array(N * N)
+        for (let l = 0; l < N; l++) {
+          const at = (i: number) => a[l * line + ((i + N) % N) * step]
+          let sum = 0
+          for (let k = -r; k <= r; k++) sum += at(k)
+          for (let i = 0; i < N; i++) {
+            b[l * line + i * step] = sum / (2 * r + 1)
+            sum += at(i + r + 1) - at(i - r)
+          }
+        }
+        a = b
+      }
+    }
+    return a
+  }
+  const white = Float32Array.from({ length: N * N }, rnd)
+  const fine = blur(white, 1)
+  const coarse = blur(white, 4)
+  const h = new Float32Array(N * N)
+  const rms = (f: Float32Array) => Math.sqrt(f.reduce((t, v) => t + v * v, 0) / f.length)
+  const rf = rms(fine)
+  const rc = rms(coarse)
+  for (let i = 0; i < N * N; i++) h[i] = fine[i] / rf + (1.6 * coarse[i]) / rc
+  const data = new Uint8Array(N * N * 4)
+  let peak = 0
+  const grad = new Float32Array(N * N * 2)
+  for (let y = 0; y < N; y++)
+    for (let x = 0; x < N; x++) {
+      const gx = h[y * N + ((x + 1) % N)] - h[y * N + ((x + N - 1) % N)]
+      const gy = h[((y + 1) % N) * N + x] - h[((y + N - 1) % N) * N + x]
+      grad[(y * N + x) * 2] = gx
+      grad[(y * N + x) * 2 + 1] = gy
+      peak = Math.max(peak, Math.abs(gx), Math.abs(gy))
+    }
+  for (let i = 0; i < N * N; i++) {
+    data[i * 4] = 128 + (127 * grad[i * 2]) / peak
+    data[i * 4 + 1] = 128 + (127 * grad[i * 2 + 1]) / peak
+    data[i * 4 + 2] = 128
+    data[i * 4 + 3] = 255
+  }
+  const t = new THREE.DataTexture(data, N, N, THREE.RGBAFormat)
+  t.wrapS = t.wrapT = THREE.RepeatWrapping
+  t.minFilter = THREE.LinearMipmapLinearFilter // minified, the slopes average out: the grain fades with distance
+  t.magFilter = THREE.LinearFilter
+  t.generateMipmaps = true
+  t.anisotropy = 4
+  t.needsUpdate = true
+  grainTexture = t
+  return t
+}
+
+/**
+ * Merges the meshes under root that skip() does not hold back into one mesh per material (and per castShadow),
+ * so a frame and each of its shadow passes draw tens of objects, not hundreds. The merged meshes keep only
+ * position and normal.
+ */
+function mergeStatic(root: THREE.Object3D, skip: (mesh: THREE.Mesh) => boolean) {
+  root.updateMatrixWorld(true)
+  const toRoot = root.matrixWorld.clone().invert()
+  const batches = new Map<string, THREE.Mesh[]>()
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh
+    if (!mesh.isMesh || mesh.children.length || skip(mesh)) return
+    const key = `${(mesh.material as THREE.Material).uuid}${mesh.castShadow}`
+    if (!batches.has(key)) batches.set(key, [])
+    batches.get(key)!.push(mesh)
+  })
+  const m4 = new THREE.Matrix4()
+  for (const parts of batches.values()) {
+    if (parts.length < 2) continue
+    const geometries = parts.map((part) => {
+      const g = part.geometry.clone()
+      for (const name of Object.keys(g.attributes))
+        if (name !== 'position' && name !== 'normal') g.deleteAttribute(name)
+      m4.multiplyMatrices(toRoot, part.matrixWorld)
+      const index = g.getIndex()
+      if (index && m4.determinant() < 0) {
+        // mirrored: keep the faces outward
+        for (let i = 0; i < index.count; i += 3) {
+          const a = index.getX(i)
+          index.setX(i, index.getX(i + 1))
+          index.setX(i + 1, a)
+        }
+      }
+      return g.applyMatrix4(m4)
+    })
+    const merged = mergeGeometries(geometries)
+    geometries.forEach((g) => g.dispose())
+    if (!merged) continue
+    const batch = new THREE.Mesh(merged, parts[0].material)
+    batch.castShadow = parts[0].castShadow
+    batch.receiveShadow = true
+    root.add(batch)
+    for (const part of parts) {
+      part.removeFromParent()
+      part.geometry.dispose()
+    }
+  }
+}
+
+function disposeMeshes(root: THREE.Object3D) {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh
+    if (!mesh.isMesh) return
+    mesh.geometry.dispose()
+    const mat = mesh.material as THREE.MeshStandardMaterial
+    mat.map?.dispose()
+    mat.alphaMap?.dispose()
+    mat.aoMap?.dispose()
+    mat.dispose()
+  })
+}
+
+/** the render's studio (soft boxes over a grey sweep) as an environment map */
+function studioEnvironment(renderer: THREE.WebGLRenderer) {
+  const env = new THREE.Scene()
+  env.background = new THREE.Color().setRGB(0.24, 0.24, 0.245)
+  const box = (
+    [x, y, z]: readonly number[],
+    w: number,
+    h: number,
+    radiance: number,
+    tint: readonly number[] = [1, 1, 1]
+  ) => {
+    const m = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped: false })
+    m.color.setRGB(tint[0] * radiance, tint[1] * radiance, tint[2] * radiance)
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), m)
+    p.position.set(x, y, z)
+    p.lookAt(0, 0.04, 0)
+    env.add(p)
+  }
+  box(KEY_POS, 1.1, 1.1, 9, KEY_TINT) // key
+  box([0.95, 0.45, 0.6], 1.4, 0.9, 5, FILL_TINT) // fill
+  box([0, 0.25, 1.3], 2.4, 0.7, 2.2) // low front card: lifts the faces turned toward the viewer
+  box([0.25, 0.75, -0.95], 1.8, 0.5, 8) // rim
+  box([0, 1.5, 0], 1.6, 1.6, 2.2) // top
+  const floor = new THREE.Mesh(
+    new THREE.CircleGeometry(6, 48),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.38, 0.38, 0.38), toneMapped: false })
+  )
+  floor.rotation.x = -Math.PI / 2
+  floor.position.y = -0.02
+  env.add(floor)
+  const pmrem = new THREE.PMREMGenerator(renderer)
+  const texture = pmrem.fromScene(env, 0.03).texture
+  pmrem.dispose()
+  disposeMeshes(env)
+  return texture
+}
+
+export default function ModelViewer() {
+  const mount = useRef<HTMLDivElement>(null)
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+
+  useEffect(() => {
+    const el = mount.current
+    if (!el) return
+    let disposed = false
+
+    // the downloads first, so they overlap with setting the scene up
+    const draco = new DRACOLoader().setDecoderPath('/draco/')
+    draco.preload()
+    const loading = new GLTFLoader().setDRACOLoader(draco).loadAsync('/model/l-amb.glb')
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' })
+    const fullRatio = Math.min(window.devicePixelRatio, 2)
+    const movingRatio = Math.min(fullRatio, MOVING_PIXEL_RATIO)
+    renderer.setPixelRatio(fullRatio)
+    // The frosted trims and LEDs blur what is behind them anyway: a half-size copy of the scene is enough for them.
+    // That copy keeps the same size in pixels at either pixel ratio, or the frosting would change when a run starts.
+    renderer.transmissionResolutionScale = 0.5
+    renderer.toneMapping = THREE.NeutralToneMapping
+    renderer.toneMappingExposure = 0.9
+    renderer.shadowMap.enabled = true
+    const canvas = renderer.domElement
+    el.appendChild(canvas)
+
+    const scene = new THREE.Scene()
+    // no background: the canvas is clear where the model is not, and the page's mountain photo shows through
+    const envMap = studioEnvironment(renderer)
+    scene.environment = envMap
+    scene.environmentIntensity = ENV_INTENSITY
+
+    const camera = new THREE.PerspectiveCamera(20, 1, 0.05, 20)
+    const controls = new OrbitControls(camera, canvas)
+    controls.enableDamping = true
+    controls.dampingFactor = 0.08
+    controls.enablePan = false
+    controls.maxPolarAngle = THREE.MathUtils.degToRad(88)
+    controls.target.set(0, 0.03, 0)
+    // narrow windows: pull back so the instrument's width still fits
+    const fit = () => Math.max(1, 1.25 / camera.aspect)
+
+    // Direct light. The render's key is a 1.1 m soft box: a grid of shadow-casting lights spread over it stands in
+    // for its penumbra. The fill, from the viewer's right and front, casts no shadow and keeps the sides from going dark.
+    const lightRig = new THREE.Group()
+    scene.add(lightRig)
+    const keyOffsets: number[][] = []
+    for (let a = 0; a < KEY_GRID; a++)
+      for (let b = 0; b < KEY_GRID; b++)
+        keyOffsets.push([(a / (KEY_GRID - 1) - 0.5) * 2 * KEY_SPREAD, (b / (KEY_GRID - 1) - 0.5) * 2 * KEY_SPREAD])
+    const keys = keyOffsets.map(([jx, jz]) => {
+      const key = new THREE.DirectionalLight(new THREE.Color().setRGB(...KEY_TINT), KEY_INTENSITY / keyOffsets.length)
+      key.position.set(KEY_POS[0] + jx, KEY_POS[1], KEY_POS[2] + jz)
+      key.castShadow = true
+      key.shadow.mapSize.set(1536, 1536)
+      const sc = key.shadow.camera
+      sc.left = sc.bottom = -0.28
+      sc.right = sc.top = 0.28
+      sc.near = 0.5
+      sc.far = 2.4
+      key.shadow.bias = -0.0003
+      key.shadow.normalBias = 0.0005
+      key.shadow.radius = 2.5
+      key.shadow.autoUpdate = false // only when the studio turns or something on the panel moves
+      lightRig.add(key)
+      return key
+    })
+    const fill = new THREE.DirectionalLight(new THREE.Color().setRGB(...FILL_TINT), FILL_INTENSITY)
+    fill.position.set(0.95, 0.45, 0.9)
+    lightRig.add(fill)
+    const updateShadows = () => keys.forEach((k) => (k.shadow.needsUpdate = true))
+
+    // no floor: the synth floats in front of the photo, and a shadow cast on thin air would look wrong
+
+    // ------------------------------------------------------------ render on demand
+    // A frame is requested only when something changed; while the orbit is still easing, controls.update() keeps
+    // reporting changes, which keeps the frames coming. Idle, nothing runs.
+    // Frames while the view is orbiting or zooming are drawn at a lower pixel ratio; once nothing has changed for a
+    // moment, one full-resolution frame replaces them. Turning a knob keeps the full ratio: with the view still,
+    // the drop in sharpness shows.
+    let raf = 0
+    let dirty = false
+    let rest = 0
+    let moving = false // the view, as opposed to a knob
+    /** true if it changed anything */
+    const setRatio = (ratio: number) => {
+      if (renderer.getPixelRatio() === ratio) return false
+      renderer.transmissionResolutionScale = (0.5 * fullRatio) / ratio
+      renderer.setPixelRatio(ratio)
+      return true
+    }
+    // The entrance animation, while it runs. It moves the camera only until the user takes hold of the view
+    // (a press or the wheel): from then on the view is theirs, and only the synth's rise plays out. The rise is
+    // the view (camera and orbit centre together) coming down from `lift` above its place: on screen that is the
+    // synth coming up, and the synth itself stays where the lights and their shadow maps are aimed.
+    let intro: { start: number; camera: boolean } | null = null
+    let lift = 0
+    const introPose = (t: number, moveCamera: boolean) => {
+      const left = Math.pow(1 - t, 4) // what is left of the move: eases out, settling slowly
+      const rise = INTRO_DROP * left - lift
+      lift += rise
+      controls.target.y += rise
+      if (moveCamera)
+        camera.position
+          .setFromSphericalCoords(
+            OPENING_DISTANCE * fit() * (1 + INTRO_PULL_BACK * left),
+            OPENING_POLAR + INTRO_TILT * left,
+            OPENING_AZIMUTH + INTRO_TURN * left
+          )
+          .add(controls.target)
+      else camera.position.y += rise
+    }
+    const takeView = () => {
+      if (intro) intro.camera = false
+    }
+    const frame = () => {
+      raf = 0
+      if (intro) {
+        const t = (performance.now() - intro.start) / INTRO_MS
+        introPose(t < INTRO_DONE ? t : 1, intro.camera)
+        dirty = true
+        if (t < INTRO_DONE) raf = requestAnimationFrame(frame)
+        else intro = null
+      }
+      controls.update()
+      if (!dirty) return
+      dirty = false
+      if (moving) setRatio(movingRatio)
+      renderer.render(scene, camera)
+      clearTimeout(rest)
+      rest = window.setTimeout(() => {
+        moving = false
+        if (setRatio(fullRatio)) renderer.render(scene, camera) // at once: resizing the canvas clears it
+      }, REST_DELAY)
+    }
+    const invalidate = () => {
+      dirty = true
+      if (!raf) raf = requestAnimationFrame(frame)
+    }
+    // the studio stays put relative to the viewer, as in the renders: orbiting turns the synth under fixed lights,
+    // so the shading and the cast shadows move across it
+    let studioAz = NaN
+    const turnStudio = () => {
+      const az = controls.getAzimuthalAngle()
+      if (az === studioAz) return
+      studioAz = az
+      lightRig.rotation.y = az
+      scene.environmentRotation.y = az
+      for (const m of metals) m.envMapRotation.y = az
+      updateShadows()
+    }
+    controls.addEventListener('change', () => {
+      moving = true
+      turnStudio()
+      invalidate()
+    })
+
+    const resize = () => {
+      const w = el.clientWidth
+      const h = el.clientHeight
+      if (!w || !h) return
+      renderer.setSize(w, h)
+      camera.aspect = w / h
+      controls.minDistance = MIN_DISTANCE * fit()
+      controls.maxDistance = MAX_DISTANCE * fit()
+      camera.updateProjectionMatrix()
+      invalidate()
+    }
+    const ro = new ResizeObserver(resize)
+    ro.observe(el)
+
+    // ------------------------------------------------------------ model
+    const pickable: THREE.Object3D[] = []
+    const metals: THREE.MeshStandardMaterial[] = []
+    const textures = new THREE.TextureLoader()
+    // textures still downloading (null: one that failed): nothing is shown before they are all in
+    const arriving: Promise<THREE.Texture | null>[] = []
+    /** a data texture from public/model, in glTF's texture coordinates; single-channel ones are read from .r only */
+    const dataTexture = (file: string, { red = false, anisotropy = renderer.capabilities.getMaxAnisotropy() } = {}) => {
+      let t!: THREE.Texture
+      arriving.push(
+        new Promise((done) => {
+          t = textures.load(`/model/${file}`, done, undefined, () => done(null))
+        })
+      )
+      t.flipY = false
+      t.colorSpace = THREE.NoColorSpace
+      t.anisotropy = anisotropy
+      if (red) t.format = THREE.RedFormat // a quarter of the GPU memory of RGBA
+      return t
+    }
+    loading
+      .then((gltf) => {
+        if (disposed) return
+        draco.dispose() // the decoder's workers are not needed again
+        const model = gltf.scene
+        const done = new Set<THREE.Material>()
+        model.traverse((o) => {
+          const mesh = o as THREE.Mesh
+          if (!mesh.isMesh) return
+          mesh.receiveShadow = true
+          mesh.castShadow = !mesh.userData.noShadow
+          const kind = CONTROL_KINDS[mesh.userData.kind]
+          if (kind) {
+            const control: Control = {
+              kind,
+              object: mesh,
+              value: kind.read(mesh),
+              momentary: !!mesh.userData.momentary,
+            }
+            mesh.userData.control = control
+            pickable.push(mesh)
+          }
+
+          const mat = mesh.material as THREE.MeshPhysicalMaterial
+          if (done.has(mat)) return
+          done.add(mat)
+          const { line, print: ink, mask, ao, decal, grain: grainStrength, shade, thickness, tint } = mat.userData
+          const parts: ShaderPart[] = []
+          if (grainStrength) parts.push(grain(grainStrength)) // powder coat
+          if (shade) parts.push(SHADES[shade])
+          if (line) parts.push(pointerLine(line))
+          if (ink) {
+            // the printed top face
+            mat.map = dataTexture(mask, { red: true })
+            // baked in Blender: the soft shade the knobs and jacks leave on the panel
+            mat.aoMap = dataTexture(ao, { red: true, anisotropy: 4 })
+            mat.aoMapIntensity = 1.5
+            parts.push(print(ink))
+          }
+          if (parts.length) patch(mat, OBJECT_SPACE, ...parts)
+          if (decal) {
+            // print on the back plate, a quad 0.03 mm off it: keep it from fighting the plate for depth
+            mat.alphaMap = dataTexture(mask)
+            mat.transparent = true
+            mat.depthWrite = false
+            mat.polygonOffset = true
+            mat.polygonOffsetFactor = -2
+            mat.polygonOffsetUnits = -2
+          }
+          if (mat.metalness > 0.5) {
+            mat.envMap = envMap
+            mat.envMapIntensity = METAL_ENV_INTENSITY
+            metals.push(mat)
+          }
+          // frosted translucent plastic (three.js draws the opaque scene once more to refract it): thickness in
+          // mm, the part's own units; the trims carry a touch of smoke so the white pointer on top stands out
+          if (thickness) mat.thickness = thickness
+          if (tint) mat.color.setRGB(tint[0], tint[1], tint[2])
+        })
+
+        // The fixed hardware (nuts, bushings, screws, jack bodies, feet: most of the meshes) is merged. Held back:
+        // the controls and what rides on them, and materials that are layered or shaded in the part's own space.
+        const moves = (o: THREE.Object3D | null): boolean => !!o && (!!o.userData.control || moves(o.parent))
+        mergeStatic(model, (mesh) => {
+          const mat = mesh.material as THREE.MeshPhysicalMaterial
+          return moves(mesh) || mat.userData.decal || mat.userData.patched || mat.transmission > 0
+        })
+
+        // centre it over the origin, feet on the floor
+        const box = new THREE.Box3().setFromObject(model)
+        const c = box.getCenter(new THREE.Vector3())
+        model.position.set(-c.x, -box.min.y, -c.z)
+        scene.add(model)
+
+        // Nothing is shown until it can be shown whole: every texture downloaded and on the GPU, every shader
+        // compiled, and one frame drawn while the canvas is still invisible. Then the canvas fades in on the
+        // entrance, which ends on the opening view.
+        const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        introPose(still ? 1 : 0, true)
+        controls.update()
+        return Promise.all(arriving)
+          .then((loaded) => {
+            if (disposed) return
+            for (const t of loaded) if (t) renderer.initTexture(t)
+            return renderer.compileAsync(scene, camera)
+          })
+          .then(() => {
+            if (disposed) return
+            turnStudio()
+            updateShadows()
+            moving = false
+            renderer.render(scene, camera)
+            if (!still) {
+              intro = { start: performance.now(), camera: true }
+              invalidate()
+            }
+            setStatus('ready')
+          })
+      })
+      .catch((err) => {
+        console.error('L-AMB model failed to load', err)
+        if (!disposed) setStatus('error')
+      })
+
+    // ------------------------------------------------------------ turning knobs, pressing switches
+    const ray = new THREE.Raycaster()
+    const ptr = new THREE.Vector2()
+    const hit = (e: PointerEvent): Control | null => {
+      const r = canvas.getBoundingClientRect()
+      ptr.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
+      ray.setFromCamera(ptr, camera)
+      const first = ray.intersectObjects(pickable, false)[0]
+      return first ? (first.object.userData.control as Control) : null
+    }
+    const setValue = (c: Control, v: number) => {
+      c.value = v
+      c.kind.write(c.object, v)
+      updateShadows()
+      invalidate()
+    }
+    let active: { control: Control; y: number; start: number; moved: boolean } | null = null
+    const down = (e: PointerEvent) => {
+      takeView()
+      const control = hit(e)
+      if (!control) return
+      active = { control, y: e.clientY, start: control.value, moved: false }
+      if (control.momentary) setValue(control, 1)
+      controls.enabled = false
+      canvas.setPointerCapture(e.pointerId)
+    }
+    const move = (e: PointerEvent) => {
+      if (!active) {
+        // hover cursor; not while a button is held, which is an orbit drag
+        if (e.pointerType === 'mouse' && !e.buttons) canvas.style.cursor = hit(e)?.kind.cursor ?? ''
+        return
+      }
+      const dy = active.y - e.clientY
+      if (Math.abs(dy) > 3) active.moved = true
+      if (active.control.kind.drag) setValue(active.control, THREE.MathUtils.clamp(active.start + dy / 220, 0, 1))
+    }
+    const up = (e: PointerEvent) => {
+      if (!active) return
+      if (active.control.momentary) setValue(active.control, 0)
+      else if (!active.moved && !active.control.kind.drag) setValue(active.control, active.control.value ? 0 : 1)
+      active = null
+      controls.enabled = true
+      canvas.releasePointerCapture(e.pointerId)
+    }
+    canvas.addEventListener('pointerdown', down, { capture: true })
+    canvas.addEventListener('pointermove', move)
+    canvas.addEventListener('pointerup', up)
+    canvas.addEventListener('wheel', takeView, { capture: true, passive: true })
+    canvas.addEventListener('pointercancel', up)
+
+    resize()
+
+    return () => {
+      disposed = true
+      cancelAnimationFrame(raf)
+      clearTimeout(rest)
+      ro.disconnect()
+      canvas.removeEventListener('pointerdown', down, { capture: true })
+      canvas.removeEventListener('pointermove', move)
+      canvas.removeEventListener('pointerup', up)
+      canvas.removeEventListener('wheel', takeView, { capture: true })
+      canvas.removeEventListener('pointercancel', up)
+      controls.dispose()
+      draco.dispose()
+      disposeMeshes(scene)
+      envMap.dispose()
+      renderer.dispose()
+      canvas.remove()
+    }
+  }, [])
+
+  return (
+    <div className={styles.viewer}>
+      <div ref={mount} className={status === 'ready' ? `${styles.canvas} ${styles.shown}` : styles.canvas} />
+      {status === 'error' && <p className={styles.status}>the 3D model could not be loaded</p>}
+    </div>
+  )
+}

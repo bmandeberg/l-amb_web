@@ -3,8 +3,7 @@
   inset: 0;
   overflow: hidden;
   touch-action: none;
-  /* the home page's backdrop */
-  background: #d4dbe1 url('/bg.jpg') center / cover no-repeat;
+  /* no backdrop of its own: the page's mountain shows through */
 }
 
 .canvas {

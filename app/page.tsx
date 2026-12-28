@@ -2,11 +2,13 @@
 
 import { CSSProperties as CSS, useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import Image from 'next/image'
+import dynamic from 'next/dynamic'
 import * as Tone from 'tone'
 import cn from 'classnames'
 import ReactSwitch from 'react-switch'
 import getNativeContext from '@/util/getNativeContext'
 import isTouchDevice from '@/util/touchDevice'
+import ViewIcon from '@/components/ViewIcon'
 import { primaryColor, secondaryColor, gray, screenWidth, screenHeight } from './globals'
 import { LFOParameters } from '@/tone/createLFO'
 import { midiNoteNumberToNoteName, noteNames } from '@/util/midi'
@@ -32,10 +34,18 @@ import Effects, {
   DEFAULT_DLY_FDBK,
   DEFAULT_REVERB,
 } from '@/components/Effects'
-import { initState, updateLocalStorage, copyPresetUrl, initStateParam, updateLocalParam } from '@/util/presets'
+import {
+  initState,
+  updateLocalStorage,
+  copyPresetUrl,
+  initStateParam,
+  updateLocalParam,
+  getParamFromQueryString,
+} from '@/util/presets'
 import usePresetManager from '@/hooks/usePresetManager'
 import { PresetContext } from '@/hooks/PresetContext'
 import Presets from '@/components/Presets'
+import useHardware from '@/hooks/useHardware'
 import styles from './page.module.css'
 
 const lfo1Default: LFOParameters = {
@@ -58,11 +68,17 @@ const lfo3Default: LFOParameters = {
 
 const scaleOptions = Object.keys(scales)
 
+// the 3D model of the hardware: loaded only when that view is opened
+const ModelViewer = dynamic(() => import('@/components/ModelViewer'), { ssr: false })
+type View = 'tree' | '3d'
+
 const BG_WIDTH = 2048 / 2
 const BG_HEIGHT = 1328 / 2
 
 const VOICE_VOLUME = -15
 const REVERB_DECAY = 3
+
+const LEAVE_MS = 450 // the hardware view's exit
 
 export default function LAMBApp() {
   const [initialized, setInitialized] = useState(false)
@@ -71,6 +87,8 @@ export default function LAMBApp() {
   const [screenSizeRatio, setScreenSizeRatio] = useState(1)
   const [showInfo, setShowInfo] = useState(false)
   const [playing, setPlaying] = useState(false)
+  // which face of the instrument is shown and heard: the tree of crossfaders, or the hardware in 3D (?view=3d)
+  const [view, setView] = useState<View>('tree')
   const [modOff, setModOff] = useState<boolean>(() => initState('modOff', false) as boolean)
   const [syncLfos, setSyncLfos] = useState<boolean>(() => initState('syncLfos', false) as boolean)
   const [solo2, setSolo2] = useState<boolean>(() => initState('solo2', false) as boolean)
@@ -123,9 +141,12 @@ export default function LAMBApp() {
   const globalVolume = useRef<Tone.Gain | null>(null)
   const updateVolume = useCallback((volume: number) => {
     setVolume(volume)
-    if (globalVolume.current) globalVolume.current.gain.value = volume
     updateLocalParam('volume', volume)
   }, [])
+  // only the view that is shown is heard
+  useEffect(() => {
+    if (globalVolume.current) globalVolume.current.gain.value = view === 'tree' ? volume : 0
+  }, [volume, view, initialized])
 
   const [lfo1Freq, setLfo1Freq] = useState<number>(() => initState('freq', 0.39, 'lfo1') as number)
 
@@ -224,7 +245,7 @@ export default function LAMBApp() {
       .start()
     Tone.connect(lfo1Node, new Tone.Pow(2).connect(voice4Gain.gain))
 
-    globalVolume.current = new Tone.Gain(volume).toDestination()
+    globalVolume.current = new Tone.Gain(view === 'tree' ? volume : 0).toDestination()
 
     // fx
     reverb.current = new Tone.Reverb(REVERB_DECAY).connect(globalVolume.current)
@@ -327,6 +348,10 @@ export default function LAMBApp() {
 
     // run once on startup
     handleResize()
+    if (getParamFromQueryString('view') === '3d') {
+      setView('3d')
+      setShown3d(true)
+    }
     setMounted(true)
 
     window.addEventListener('resize', handleResize)
@@ -354,7 +379,7 @@ export default function LAMBApp() {
   const [lfo1, lfo2, lfo3, auxLfo] = lfoValues
 
   useEffect(() => {
-    if (!initialized || !playing) return
+    if (!initialized || !playing || view !== 'tree') return
     let raf: number
     // touch devices get every other frame (~30fps) — halves render work, glows/scopes stay smooth enough
     const frameSkip = isTouchDevice() ? 2 : 1
@@ -377,7 +402,7 @@ export default function LAMBApp() {
     return () => cancelAnimationFrame(raf)
     // the lfo refs are stable; only re-arm when play state changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialized, playing])
+  }, [initialized, playing, view])
 
   const updateAuxLfoShape = useCallback(
     (newShape: boolean) => {
@@ -413,12 +438,45 @@ export default function LAMBApp() {
     setName: setPresetName,
     dirty: presetDirty,
     epoch: presetEpoch,
+    rehydrate: rehydratePatch,
     loadPreset,
     savePreset,
     saveAsNew,
     deletePreset,
   } = usePresetManager()
   const presetContextValue = useMemo(() => ({ epoch: presetEpoch }), [presetEpoch])
+
+  // the hardware view
+  const [shown3d, setShown3d] = useState(false)
+  // cables see-through, so that the panel under them can be read (kept between visits)
+  const [ghostCables, setGhostCables] = useState(false)
+  useEffect(() => setGhostCables(window.localStorage.getItem('ghostCables') === '1'), [])
+  const toggleGhostCables = useCallback(
+    () =>
+      setGhostCables((on) => {
+        window.localStorage.setItem('ghostCables', on ? '0' : '1')
+        return !on
+      }),
+    []
+  )
+  const leaving = useRef(0)
+  const hardware = useHardware(initialized, playing, view === '3d', rehydratePatch)
+  const switchView = useCallback((to: View) => {
+    // the address says which view; a sound it carried (?preset=, ?hw=) has been taken in by now, and would
+    // override what is carried between the views if it stayed
+    window.history.replaceState(null, '', window.location.pathname + (to === '3d' ? '?view=3d' : ''))
+    setView(to)
+    // the hardware stays up while it animates out
+    clearTimeout(leaving.current)
+    if (to === '3d') setShown3d(true)
+    else leaving.current = window.setTimeout(() => setShown3d(false), LEAVE_MS)
+  }, [])
+  const copyLink = useCallback(() => {
+    if (view === '3d') navigator.clipboard?.writeText(hardware.link())
+    else copyPresetUrl()
+    setLinkCopied(true)
+    setTimeout(() => setLinkCopied(false), 2000)
+  }, [view, hardware])
 
   // re-apply page-level state when a preset is loaded (the live patch in
   // localStorage was already swapped; here we push it into state + audio without
@@ -464,8 +522,10 @@ export default function LAMBApp() {
     [modMatrix, modOff, lfo1, lfo2, lfo3, auxLfo, sequencerValue]
   )
 
-  const showLfo1Controls = useMemo(() => playing && !solo2 && !solo3, [playing, solo2, solo3])
-  const showLfo2Controls = useMemo(() => playing && !solo3, [playing, solo3])
+  // the tree is unfolded while it plays and is the view shown
+  const open = playing && view === 'tree'
+  const showLfo1Controls = useMemo(() => open && !solo2 && !solo3, [open, solo2, solo3])
+  const showLfo2Controls = useMemo(() => open && !solo3, [open, solo3])
 
   const pitch1Level = useMemo(() => (1 - lfo3) * (1 - lfo2) * (1 - lfo1), [lfo1, lfo2, lfo3])
   const pitch2Level = useMemo(() => lfo3 * (1 - lfo2) * (1 - lfo1), [lfo1, lfo2, lfo3])
@@ -476,8 +536,99 @@ export default function LAMBApp() {
 
   if (!mounted) return null
 
+  // the parts of the header that both views show
+  const logo = <Image src="/logotype.png" alt="L-AMB Logo" width={289.36} height={40} />
+  const playStopButton = (
+    <Image
+      className={styles.playStopButton}
+      src={!playing ? '/play.svg' : '/stop.svg'}
+      alt="Play/Stop Button"
+      width={40}
+      height={40}
+      onClick={playStop}
+    />
+  )
+  const linkButton = (
+    <Image
+      className={styles.linkIcon}
+      src="/link.png"
+      alt="Link Icon"
+      width={21}
+      height={21}
+      title="Copy link to this sound"
+      onClick={copyLink}
+    />
+  )
+  const manbergLink = (
+    <a className={styles.manbergLink} href="https://phasemachine.com">
+      <Image src="/manberg.png" alt="Manberg Logo" width={141.84} height={40} style={{ marginTop: -4 }} />
+    </a>
+  )
+
   return (
     <PresetContext.Provider value={presetContextValue}>
+      {shown3d && (
+        <div
+          className={cn(styles.hardware, { [styles.leaving]: view !== '3d' })}
+          style={
+            {
+              '--primary-color': primaryColor,
+              '--secondary-color': secondaryColor,
+              '--gray': gray,
+              '--leave-time': LEAVE_MS + 'ms',
+            } as CSS
+          }>
+          {/* the hardware has no power switch: the first touch of it starts the sound */}
+          <div className={styles.hardwareModel} onPointerDownCapture={initialized ? undefined : playStop}>
+            <ModelViewer
+              handle={hardware.attach}
+              onControl={hardware.onControl}
+              onCables={hardware.onCables}
+              ghostCables={ghostCables}
+            />
+          </div>
+          {/* the page's own header, at the page's scale */}
+          <div
+            className={styles.hardwareBar}
+            style={{ transform: `scale(${screenSizeRatio})`, width: `${100 / screenSizeRatio}%` }}>
+            <div className={styles.header}>
+              <div className={styles.headerLeft}>
+                {logo}
+                {playStopButton}
+              </div>
+              <div className={styles.headerRight}>
+                <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>
+                  link copied to clipboard!
+                </div>
+                <button
+                  className={cn(styles.viewToggle, { [styles.dim]: ghostCables })}
+                  title={ghostCables ? 'Show the cables solid' : 'Make the cables see-through'}
+                  onClick={toggleGhostCables}>
+                  <svg
+                    width={24}
+                    height={21}
+                    viewBox="0 0 24 21"
+                    fill="none"
+                    stroke="var(--secondary-color)"
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                    aria-hidden="true">
+                    {/* a patch cable: a lead sagging between two jacks */}
+                    <circle cx="4.2" cy="4.2" r="3" />
+                    <circle cx="19.8" cy="16.8" r="3" />
+                    <path d="M4.2 7.2C4.2 21 12 18.5 12 10.5S19.8 0 19.8 13.8" />
+                  </svg>
+                </button>
+                <button className={styles.viewToggle} title="Tree view" onClick={() => switchView('tree')}>
+                  <ViewIcon view="tree" />
+                </button>
+                {linkButton}
+                {manbergLink}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <div
         className={cn(styles.page, { [styles.loaded]: mounted })}
         style={
@@ -501,443 +652,430 @@ export default function LAMBApp() {
           draggable="false"
         />
 
-        {/* info text */}
-        <Image
-          className={cn(styles.infoText, { [styles.active]: showInfo })}
-          src="/info-text.webp"
-          alt="Hi! This is a web version of a hardware synthesizer I'm developing. It will be available soon! Feel free to hit me up @manberg_llc on Instagram or manberg@manberg.zone. Each one of these arcs represents a crossfader. It fades between a synthesizer voice on the right side, and the next crossfader down the tree on the left side. The position of the crossfade is determined by a low frequency oscillator, where you can select the frequency, shape, and duty cycle (symmetry). So, the bottom crossfader will only be heard when both other crossfaders are playing their left sides. The right section is all about modulation. We have a sequencer and an LFO, but you can also use the core LFO's as mod sources. The modulation routing happens in the mod matrix. There are four synthesizer voices. You can tune them to specific keys and scales."
-          width={1727}
-          height={958}
-        />
-        <a href="https://www.instagram.com/manberg_llc/" target="_blank" rel="noopener noreferrer">
+        {/* the tree view: folded shut and faded out while the hardware is shown */}
+        <div className={cn(styles.treeLayer, { [styles.away]: view === '3d' })} inert={view === '3d'}>
+          {/* info text */}
           <Image
-            className={cn(styles.instaLink, { [styles.active]: showInfo })}
-            src={instaLinkSrc}
-            alt="Instagram: @manberg_llc"
-            width={208.5}
-            height={39.5}
-            onMouseEnter={() => setInstaLinkSrc('/insta-blue.png')}
-            onMouseLeave={() => setInstaLinkSrc('/insta-pink.png')}
+            className={cn(styles.infoText, { [styles.active]: showInfo })}
+            src="/info-text.webp"
+            alt="Hi! This is a web version of a hardware synthesizer I'm developing. It will be available soon! Feel free to hit me up @manberg_llc on Instagram or manberg@manberg.zone. Each one of these arcs represents a crossfader. It fades between a synthesizer voice on the right side, and the next crossfader down the tree on the left side. The position of the crossfade is determined by a low frequency oscillator, where you can select the frequency, shape, and duty cycle (symmetry). So, the bottom crossfader will only be heard when both other crossfaders are playing their left sides. The right section is all about modulation. We have a sequencer and an LFO, but you can also use the core LFO's as mod sources. The modulation routing happens in the mod matrix. There are four synthesizer voices. You can tune them to specific keys and scales."
+            width={1727}
+            height={958}
           />
-        </a>
-        <a href="mailto:manberg@manberg.zone" target="_blank" rel="noopener noreferrer">
-          <Image
-            className={cn(styles.emailLink, { [styles.active]: showInfo })}
-            src={emailLinkSrc}
-            alt="Email: manberg@manberg.zone"
-            width={307}
-            height={43.5}
-            onMouseEnter={() => setEmailLinkSrc('/email-blue.png')}
-            onMouseLeave={() => setEmailLinkSrc('/email-pink.png')}
-          />
-        </a>
+          <a href="https://www.instagram.com/manberg_llc/" target="_blank" rel="noopener noreferrer">
+            <Image
+              className={cn(styles.instaLink, { [styles.active]: showInfo })}
+              src={instaLinkSrc}
+              alt="Instagram: @manberg_llc"
+              width={208.5}
+              height={39.5}
+              onMouseEnter={() => setInstaLinkSrc('/insta-blue.png')}
+              onMouseLeave={() => setInstaLinkSrc('/insta-pink.png')}
+            />
+          </a>
+          <a href="mailto:manberg@manberg.zone" target="_blank" rel="noopener noreferrer">
+            <Image
+              className={cn(styles.emailLink, { [styles.active]: showInfo })}
+              src={emailLinkSrc}
+              alt="Email: manberg@manberg.zone"
+              width={307}
+              height={43.5}
+              onMouseEnter={() => setEmailLinkSrc('/email-blue.png')}
+              onMouseLeave={() => setEmailLinkSrc('/email-pink.png')}
+            />
+          </a>
 
-        {/* container graphic */}
-        <TiltContainer maxTilt={1} perspective={700}>
-          <ContainerGraphic playing={playing} gradientRef={bgGraphicRef} />
-        </TiltContainer>
+          {/* container graphic */}
+          <TiltContainer maxTilt={1} perspective={700}>
+            <ContainerGraphic playing={open} gradientRef={bgGraphicRef} />
+          </TiltContainer>
 
-        {/* info overlay */}
-        <div className={styles.infoLayer}>
-          {/* header */}
-          <div className={styles.header}>
-            <div className={styles.headerLeft}>
-              <Image src="/logotype.png" alt="L-AMB Logo" width={289.36} height={40} />
-              <Image
-                className={styles.playStopButton}
-                src={!playing ? '/play.svg' : '/stop.svg'}
-                alt="Play/Stop Button"
-                width={40}
-                height={40}
-                onClick={playStop}
-              />
-              <div className={cn(styles.globalControls, { [styles.active]: playing })}>
-                <div className={styles.globalKnob}>
-                  <LinearKnob
-                    min={0}
-                    max={1}
-                    value={volume}
-                    onChange={updateVolume}
-                    strokeColor={secondaryColor}
-                    label="Volume"
+          {/* info overlay */}
+          <div className={styles.infoLayer}>
+            {/* header */}
+            <div className={styles.header}>
+              <div className={styles.headerLeft}>
+                {logo}
+                {playStopButton}
+                <div className={cn(styles.globalControls, { [styles.active]: open })}>
+                  <div className={styles.globalKnob}>
+                    <LinearKnob
+                      min={0}
+                      max={1}
+                      value={volume}
+                      onChange={updateVolume}
+                      strokeColor={secondaryColor}
+                      label="Volume"
+                    />
+                  </div>
+                  <Presets
+                    presetOptions={presetOptions}
+                    activeId={activePresetId}
+                    name={presetName}
+                    setName={setPresetName}
+                    dirty={presetDirty}
+                    isPlaceholder={isPlaceholder}
+                    loadPreset={loadPreset}
+                    savePreset={savePreset}
+                    saveAsNew={saveAsNew}
+                    deletePreset={deletePreset}
                   />
                 </div>
-                <Presets
-                  presetOptions={presetOptions}
-                  activeId={activePresetId}
-                  name={presetName}
-                  setName={setPresetName}
-                  dirty={presetDirty}
-                  isPlaceholder={isPlaceholder}
-                  loadPreset={loadPreset}
-                  savePreset={savePreset}
-                  saveAsNew={saveAsNew}
-                  deletePreset={deletePreset}
+              </div>
+              <div className={styles.headerRight}>
+                <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>
+                  link copied to clipboard!
+                </div>
+                <button className={styles.viewToggle} title="3D view" onClick={() => switchView('3d')}>
+                  <ViewIcon view="3d" />
+                </button>
+                {linkButton}
+                <Image
+                  className={styles.infoIcon}
+                  src="/info.png"
+                  alt="Info Icon"
+                  width={24}
+                  height={24}
+                  title="What's this?"
+                  onClick={() => {
+                    if (!showInfo && playing) playStop()
+                    setShowInfo((showInfo) => !showInfo)
+                  }}
                 />
+                {manbergLink}
               </div>
             </div>
-            <div className={styles.headerRight}>
-              <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>link copied to clipboard!</div>
-              <Image
-                className={styles.linkIcon}
-                src="/link.png"
-                alt="Link Icon"
-                width={21}
-                height={21}
-                title="Copy link to this sound"
-                onClick={() => {
-                  copyPresetUrl()
-                  setLinkCopied(true)
-                  setTimeout(() => setLinkCopied(false), 2000)
-                }}
-              />
-              <Image
-                className={styles.infoIcon}
-                src="/info.png"
-                alt="Info Icon"
-                width={24}
-                height={24}
-                title="What's this?"
-                onClick={() => {
-                  if (!showInfo && playing) playStop()
-                  setShowInfo((showInfo) => !showInfo)
-                }}
-              />
-              <a className={styles.manbergLink} href="https://phasemachine.com">
-                <Image src="/manberg.png" alt="Manberg Logo" width={141.84} height={40} style={{ marginTop: -4 }} />
-              </a>
-            </div>
-          </div>
 
-          <TiltContainer maxTilt={0.5} perspective={900}>
-            <div className={cn(styles.infoBody, { [styles.active]: playing })}>
-              {/* main LFO controls */}
-              <div className={styles.lfoControls}>
-                <div className={cn(styles.lfoControlContainer, { [styles.active]: showLfo1Controls })}>
-                  <div className={styles.lfoControlHeader}>
-                    <p>LFO1</p>
-                    <div>
-                      <Checkbox
-                        checked={syncLfos}
-                        onChange={(syncLfos) => {
-                          setSyncLfos(syncLfos)
-                          updateLocalStorage('syncLfos', syncLfos)
-                        }}
-                        label="SYNC"
+            <TiltContainer maxTilt={0.5} perspective={900}>
+              <div className={cn(styles.infoBody, { [styles.active]: open })}>
+                {/* main LFO controls */}
+                <div className={styles.lfoControls}>
+                  <div className={cn(styles.lfoControlContainer, { [styles.active]: showLfo1Controls })}>
+                    <div className={styles.lfoControlHeader}>
+                      <p>LFO1</p>
+                      <div>
+                        <Checkbox
+                          checked={syncLfos}
+                          onChange={(syncLfos) => {
+                            setSyncLfos(syncLfos)
+                            updateLocalStorage('syncLfos', syncLfos)
+                          }}
+                          label="SYNC"
+                        />
+                      </div>
+                    </div>
+                    <div className={styles.lfoControl}>
+                      <LFOScope value={lfo1} />
+                      <LFOControls
+                        init={lfo1Default}
+                        setFrequency={setLfo1Frequency}
+                        setDutyCycle={setLfo1Duty}
+                        setShape={setLfo1Shape}
+                        lfo1Freq={lfo1Freq}
+                        setLfo1Freq={setLfo1Freq}
+                        freqMod={modVal(0)}
+                        dutyMod={modVal(1)}
+                        index={1}
                       />
                     </div>
                   </div>
-                  <div className={styles.lfoControl}>
-                    <LFOScope value={lfo1} />
-                    <LFOControls
-                      init={lfo1Default}
-                      setFrequency={setLfo1Frequency}
-                      setDutyCycle={setLfo1Duty}
-                      setShape={setLfo1Shape}
-                      lfo1Freq={lfo1Freq}
-                      setLfo1Freq={setLfo1Freq}
-                      freqMod={modVal(0)}
-                      dutyMod={modVal(1)}
-                      index={1}
-                    />
+                  <div
+                    className={cn(styles.lfoControlContainer, { [styles.active]: showLfo2Controls })}
+                    style={{ marginRight: 100 }}>
+                    <div className={styles.lfoControlHeader}>
+                      <p>LFO2</p>
+                      <div>
+                        <Checkbox
+                          checked={solo2}
+                          onChange={(solo2) => {
+                            setSolo2(solo2)
+                            updateLocalStorage('solo2', solo2)
+                          }}
+                          label="SOLO"
+                        />
+                      </div>
+                    </div>
+                    <div className={styles.lfoControl}>
+                      <LFOScope value={lfo2} />
+                      <LFOControls
+                        init={lfo2Default}
+                        setFrequency={setLfo2Frequency}
+                        setDutyCycle={setLfo2Duty}
+                        setShape={setLfo2Shape}
+                        freqMod={modVal(2)}
+                        dutyMod={modVal(3)}
+                        syncLfos={syncLfos}
+                        lfo1Freq={lfo1Freq}
+                        lfo1Phase={lfo1Phase}
+                        setPhase={setLfo2Phase}
+                        index={2}
+                      />
+                    </div>
+                  </div>
+                  <div
+                    className={cn(styles.lfoControlContainer, { [styles.active]: open })}
+                    style={{ marginRight: 197 }}>
+                    <div className={styles.lfoControlHeader}>
+                      <p>LFO3</p>
+                      <div>
+                        <Checkbox
+                          checked={solo3}
+                          onChange={(solo3) => {
+                            setSolo3(solo3)
+                            updateLocalStorage('solo3', solo3)
+                          }}
+                          label="SOLO"
+                        />
+                      </div>
+                    </div>
+                    <div className={styles.lfoControl}>
+                      <LFOScope value={lfo3} />
+                      <LFOControls
+                        init={lfo3Default}
+                        setFrequency={setLfo3Frequency}
+                        setDutyCycle={setLfo3Duty}
+                        setShape={setLfo3Shape}
+                        freqMod={modVal(4)}
+                        dutyMod={modVal(5)}
+                        lfo1Freq={lfo1Freq}
+                        syncLfos={syncLfos}
+                        lfo1Phase={lfo1Phase}
+                        setPhase={setLfo3Phase}
+                        index={3}
+                      />
+                    </div>
                   </div>
                 </div>
+
+                {/* voice controls */}
+                <div className={cn(styles.voiceAux, { [styles.active]: open })}>
+                  <div className={styles.voiceAuxControl} style={{ marginRight: 270 }}>
+                    <p suppressHydrationWarning>{pitch1NoteName}</p>
+                  </div>
+                  <div className={styles.voiceAuxControl}>
+                    <p suppressHydrationWarning>{pitch2NoteName}</p>
+                  </div>
+                  <div className={styles.voiceAuxControl}>
+                    <p suppressHydrationWarning>{pitch3NoteName}</p>
+                  </div>
+                  <div className={styles.voiceAuxControl}>
+                    <p suppressHydrationWarning>{pitch4NoteName}</p>
+
+                    {/* voice global controls */}
+                    <div className={styles.voiceGlobalControls}>
+                      <div className={styles.voiceGlobalControl}>
+                        <LinearKnob
+                          min={0}
+                          max={11}
+                          step={1}
+                          value={transpose}
+                          onChange={(transpose) => {
+                            setTranspose(transpose)
+                            updateLocalStorage('transpose', transpose)
+                          }}
+                          strokeColor={secondaryColor}
+                        />
+                        <p>
+                          root:
+                          <br />
+                          {noteNames[transpose]}
+                        </p>
+                      </div>
+                      <div className={styles.voiceGlobalControl}>
+                        <LinearKnob
+                          min={0}
+                          max={scaleOptions.length - 1}
+                          step={1}
+                          value={scale}
+                          onChange={(scale) => {
+                            setScale(scale)
+                            updateLocalStorage('scale', scale)
+                          }}
+                          strokeColor={secondaryColor}
+                        />
+                        <p>
+                          scale:
+                          <br />
+                          {scaleOptions[scale]}
+                        </p>
+                      </div>
+                      <svg className={styles.voiceGlobalControlDivider} width="60" height="40">
+                        <line x1="0" y1="20" x2="60" y2="20" stroke={secondaryColor} strokeWidth="2" />
+                        <line x1="59" y1="0" x2="59" y2="40" stroke={secondaryColor} strokeWidth="2" />
+                      </svg>
+                    </div>
+                  </div>
+                </div>
+
+                {/* modulation */}
                 <div
-                  className={cn(styles.lfoControlContainer, { [styles.active]: showLfo2Controls })}
-                  style={{ marginRight: 100 }}>
-                  <div className={styles.lfoControlHeader}>
-                    <p>LFO2</p>
-                    <div>
-                      <Checkbox
-                        checked={solo2}
-                        onChange={(solo2) => {
-                          setSolo2(solo2)
-                          updateLocalStorage('solo2', solo2)
-                        }}
-                        label="SOLO"
-                      />
-                    </div>
-                  </div>
-                  <div className={styles.lfoControl}>
-                    <LFOScope value={lfo2} />
-                    <LFOControls
-                      init={lfo2Default}
-                      setFrequency={setLfo2Frequency}
-                      setDutyCycle={setLfo2Duty}
-                      setShape={setLfo2Shape}
-                      freqMod={modVal(2)}
-                      dutyMod={modVal(3)}
-                      syncLfos={syncLfos}
-                      lfo1Freq={lfo1Freq}
-                      lfo1Phase={lfo1Phase}
-                      setPhase={setLfo2Phase}
-                      index={2}
-                    />
-                  </div>
-                </div>
-                <div
-                  className={cn(styles.lfoControlContainer, { [styles.active]: playing })}
-                  style={{ marginRight: 197 }}>
-                  <div className={styles.lfoControlHeader}>
-                    <p>LFO3</p>
-                    <div>
-                      <Checkbox
-                        checked={solo3}
-                        onChange={(solo3) => {
-                          setSolo3(solo3)
-                          updateLocalStorage('solo3', solo3)
-                        }}
-                        label="SOLO"
-                      />
-                    </div>
-                  </div>
-                  <div className={styles.lfoControl}>
-                    <LFOScope value={lfo3} />
-                    <LFOControls
-                      init={lfo3Default}
-                      setFrequency={setLfo3Frequency}
-                      setDutyCycle={setLfo3Duty}
-                      setShape={setLfo3Shape}
-                      freqMod={modVal(4)}
-                      dutyMod={modVal(5)}
-                      lfo1Freq={lfo1Freq}
-                      syncLfos={syncLfos}
-                      lfo1Phase={lfo1Phase}
-                      setPhase={setLfo3Phase}
-                      index={3}
-                    />
-                  </div>
-                </div>
-              </div>
+                  className={cn(styles.modulationContainer, {
+                    [styles.active]: open,
+                    [styles.bypassed]: modOff,
+                  })}>
+                  <Sequencer
+                    setSequencerValue={setSequencerValue}
+                    initialized={initialized}
+                    lfo1Phase={lfo1Phase}
+                    playing={open}
+                    lfo1Freq={lfo1Freq}
+                  />
 
-              {/* voice controls */}
-              <div className={cn(styles.voiceAux, { [styles.active]: playing })}>
-                <div className={styles.voiceAuxControl} style={{ marginRight: 270 }}>
-                  <p suppressHydrationWarning>{pitch1NoteName}</p>
-                </div>
-                <div className={styles.voiceAuxControl}>
-                  <p suppressHydrationWarning>{pitch2NoteName}</p>
-                </div>
-                <div className={styles.voiceAuxControl}>
-                  <p suppressHydrationWarning>{pitch3NoteName}</p>
-                </div>
-                <div className={styles.voiceAuxControl}>
-                  <p suppressHydrationWarning>{pitch4NoteName}</p>
+                  <div className={styles.horizontalDivider} style={{ marginTop: -18 }}></div>
 
-                  {/* voice global controls */}
-                  <div className={styles.voiceGlobalControls}>
-                    <div className={styles.voiceGlobalControl}>
+                  <div className={styles.auxLfoContainer}>
+                    <p>LFO4</p>
+
+                    <div className={styles.auxLfoControl}>
                       <LinearKnob
-                        min={0}
-                        max={11}
-                        step={1}
-                        value={transpose}
-                        onChange={(transpose) => {
-                          setTranspose(transpose)
-                          updateLocalStorage('transpose', transpose)
-                        }}
+                        min={0.1}
+                        max={10}
+                        value={auxLfoFreq}
+                        onChange={updateAuxLfoFreq}
                         strokeColor={secondaryColor}
+                        taper="log"
                       />
-                      <p>
-                        root:
-                        <br />
-                        {noteNames[transpose]}
-                      </p>
+                      <p className={styles.auxLfoFreq}>{auxLfoFreq.toFixed(2)} Hz</p>
                     </div>
-                    <div className={styles.voiceGlobalControl}>
-                      <LinearKnob
-                        min={0}
-                        max={scaleOptions.length - 1}
-                        step={1}
-                        value={scale}
-                        onChange={(scale) => {
-                          setScale(scale)
-                          updateLocalStorage('scale', scale)
-                        }}
-                        strokeColor={secondaryColor}
+
+                    <div className={styles.auxLfoIndicator} style={{ opacity: auxLfo * 0.7 + 0.3 }}></div>
+                  </div>
+
+                  <div className={styles.shapeControl}>
+                    <svg width={14} height={14} viewBox="0 0 14 14">
+                      <rect
+                        x={0}
+                        y={0}
+                        width={14}
+                        height={14}
+                        stroke={auxLfoShape ? gray : secondaryColor}
+                        strokeWidth={4}
+                        fill="none"
                       />
-                      <p>
-                        scale:
-                        <br />
-                        {scaleOptions[scale]}
-                      </p>
-                    </div>
-                    <svg className={styles.voiceGlobalControlDivider} width="60" height="40">
-                      <line x1="0" y1="20" x2="60" y2="20" stroke={secondaryColor} strokeWidth="2" />
-                      <line x1="59" y1="0" x2="59" y2="40" stroke={secondaryColor} strokeWidth="2" />
+                    </svg>
+                    <ReactSwitch
+                      onChange={updateAuxLfoShape}
+                      checked={auxLfoShape}
+                      uncheckedIcon={false}
+                      checkedIcon={false}
+                      width={48}
+                      height={24}
+                    />
+                    <svg width={14} height={14} viewBox="0 0 14 14">
+                      <polygon
+                        points="7,1 13,13 1,13"
+                        stroke={auxLfoShape ? secondaryColor : gray}
+                        strokeWidth={2}
+                        fill="none"
+                      />
                     </svg>
                   </div>
-                </div>
-              </div>
 
-              {/* modulation */}
-              <div
-                className={cn(styles.modulationContainer, {
-                  [styles.active]: playing,
-                  [styles.bypassed]: modOff,
-                })}>
-                <Sequencer
-                  setSequencerValue={setSequencerValue}
-                  initialized={initialized}
-                  lfo1Phase={lfo1Phase}
-                  playing={playing}
-                  lfo1Freq={lfo1Freq}
-                />
+                  <div className={styles.horizontalDivider} style={{ marginLeft: 190, marginTop: 30, width: 70 }}></div>
 
-                <div className={styles.horizontalDivider} style={{ marginTop: -18 }}></div>
-
-                <div className={styles.auxLfoContainer}>
-                  <p>LFO4</p>
-
-                  <div className={styles.auxLfoControl}>
-                    <LinearKnob
-                      min={0.1}
-                      max={10}
-                      value={auxLfoFreq}
-                      onChange={updateAuxLfoFreq}
-                      strokeColor={secondaryColor}
-                      taper="log"
-                    />
-                    <p className={styles.auxLfoFreq}>{auxLfoFreq.toFixed(2)} Hz</p>
+                  <div className={styles.modOff}>
+                    <p>MOD OFF</p>
+                    <svg
+                      className={styles.modOffToggle}
+                      width="13"
+                      height="13"
+                      viewBox="0 0 13 13"
+                      onClick={() => {
+                        setModOff((modOff) => {
+                          updateLocalStorage('modOff', !modOff)
+                          return !modOff
+                        })
+                      }}>
+                      <line x1="0" y1="0" x2="13" y2="13" stroke={modOff ? secondaryColor : gray} strokeWidth="2" />
+                      <line x1="13" y1="0" x2="0" y2="13" stroke={modOff ? secondaryColor : gray} strokeWidth="2" />
+                    </svg>
                   </div>
 
-                  <div className={styles.auxLfoIndicator} style={{ opacity: auxLfo * 0.7 + 0.3 }}></div>
+                  {/* mod matrix */}
+                  <ModMatrix playing={open} modMatrix={modMatrix} setModMatrix={updateModMatrix} />
+                  <p className={styles.modMatrixLabel}>MOD MATRIX</p>
                 </div>
 
-                <div className={styles.shapeControl}>
-                  <svg width={14} height={14} viewBox="0 0 14 14">
-                    <rect
-                      x={0}
-                      y={0}
-                      width={14}
-                      height={14}
-                      stroke={auxLfoShape ? gray : secondaryColor}
-                      strokeWidth={4}
-                      fill="none"
-                    />
-                  </svg>
-                  <ReactSwitch
-                    onChange={updateAuxLfoShape}
-                    checked={auxLfoShape}
-                    uncheckedIcon={false}
-                    checkedIcon={false}
-                    width={48}
-                    height={24}
-                  />
-                  <svg width={14} height={14} viewBox="0 0 14 14">
-                    <polygon
-                      points="7,1 13,13 1,13"
-                      stroke={auxLfoShape ? secondaryColor : gray}
-                      strokeWidth={2}
-                      fill="none"
-                    />
-                  </svg>
-                </div>
-
-                <div className={styles.horizontalDivider} style={{ marginLeft: 190, marginTop: 30, width: 70 }}></div>
-
-                <div className={styles.modOff}>
-                  <p>MOD OFF</p>
-                  <svg
-                    className={styles.modOffToggle}
-                    width="13"
-                    height="13"
-                    viewBox="0 0 13 13"
-                    onClick={() => {
-                      setModOff((modOff) => {
-                        updateLocalStorage('modOff', !modOff)
-                        return !modOff
-                      })
-                    }}>
-                    <line x1="0" y1="0" x2="13" y2="13" stroke={modOff ? secondaryColor : gray} strokeWidth="2" />
-                    <line x1="13" y1="0" x2="0" y2="13" stroke={modOff ? secondaryColor : gray} strokeWidth="2" />
-                  </svg>
-                </div>
-
-                {/* mod matrix */}
-                <ModMatrix playing={playing} modMatrix={modMatrix} setModMatrix={updateModMatrix} />
-                <p className={styles.modMatrixLabel}>MOD MATRIX</p>
+                {/* effects */}
+                <Effects
+                  delay={delay}
+                  filter={filter}
+                  distortion={distortion}
+                  reverb={reverb}
+                  distMod={modVal(10)}
+                  lpfMod={modVal(11)}
+                  dlyTimeMod={modVal(12)}
+                  playing={open}
+                />
               </div>
+            </TiltContainer>
+          </div>
 
-              {/* effects */}
-              <Effects
-                delay={delay}
-                filter={filter}
-                distortion={distortion}
-                reverb={reverb}
-                distMod={modVal(10)}
-                lpfMod={modVal(11)}
-                dlyTimeMod={modVal(12)}
-                playing={playing}
-              />
+          {/* main binary tree graph */}
+          <TiltContainer maxTilt={1} perspective={900}>
+            <BinaryTree lfo1={lfo1} lfo2={lfo2} lfo3={lfo3} allOn={!open} solo2={solo2} solo3={solo3} />
+
+            {/* voices */}
+            <div className={cn(styles.voices, { [styles.active]: open })}>
+              <div className={styles.voiceContainer} style={{ marginRight: 268 }}>
+                <VoiceTypeSelector voiceType={voice1Type} setVoiceType={setVoice1Type} voiceRef={voice1Ref} index={1} />
+                <Voice
+                  pitch={pitch1}
+                  setPitch={setPitch1}
+                  scale={scaleOptions[scale] as ScaleName}
+                  modVal={modVal(6)}
+                  level={pitch1Level}
+                  index={0}
+                />
+              </div>
+              <div className={styles.voiceContainer}>
+                <VoiceTypeSelector voiceType={voice2Type} setVoiceType={setVoice2Type} voiceRef={voice2Ref} index={2} />
+                <Voice
+                  pitch={pitch2}
+                  setPitch={setPitch2}
+                  scale={scaleOptions[scale] as ScaleName}
+                  modVal={modVal(7)}
+                  level={pitch2Level}
+                  index={1}
+                />
+              </div>
+              <div className={styles.voiceContainer}>
+                <VoiceTypeSelector
+                  voiceType={voice3Type}
+                  setVoiceType={setVoice3Type}
+                  voiceRef={voice3Ref}
+                  pulseInit={0.818}
+                  index={3}
+                />
+                <Voice
+                  pitch={pitch3}
+                  setPitch={setPitch3}
+                  scale={scaleOptions[scale] as ScaleName}
+                  modVal={modVal(8)}
+                  level={pitch3Level}
+                  index={2}
+                />
+              </div>
+              <div className={styles.voiceContainer}>
+                <VoiceTypeSelector
+                  voiceType={voice4Type}
+                  setVoiceType={setVoice4Type}
+                  voiceRef={voice4Ref}
+                  fatInit={60}
+                  index={4}
+                />
+                <Voice
+                  pitch={pitch4}
+                  setPitch={setPitch4}
+                  scale={scaleOptions[scale] as ScaleName}
+                  modVal={modVal(9)}
+                  level={lfo1}
+                  index={3}
+                />
+              </div>
             </div>
           </TiltContainer>
         </div>
-
-        {/* main binary tree graph */}
-        <TiltContainer maxTilt={1} perspective={900}>
-          <BinaryTree lfo1={lfo1} lfo2={lfo2} lfo3={lfo3} allOn={!playing} solo2={solo2} solo3={solo3} />
-
-          {/* voices */}
-          <div className={cn(styles.voices, { [styles.active]: playing })}>
-            <div className={styles.voiceContainer} style={{ marginRight: 268 }}>
-              <VoiceTypeSelector voiceType={voice1Type} setVoiceType={setVoice1Type} voiceRef={voice1Ref} index={1} />
-              <Voice
-                pitch={pitch1}
-                setPitch={setPitch1}
-                scale={scaleOptions[scale] as ScaleName}
-                modVal={modVal(6)}
-                level={pitch1Level}
-                index={0}
-              />
-            </div>
-            <div className={styles.voiceContainer}>
-              <VoiceTypeSelector voiceType={voice2Type} setVoiceType={setVoice2Type} voiceRef={voice2Ref} index={2} />
-              <Voice
-                pitch={pitch2}
-                setPitch={setPitch2}
-                scale={scaleOptions[scale] as ScaleName}
-                modVal={modVal(7)}
-                level={pitch2Level}
-                index={1}
-              />
-            </div>
-            <div className={styles.voiceContainer}>
-              <VoiceTypeSelector
-                voiceType={voice3Type}
-                setVoiceType={setVoice3Type}
-                voiceRef={voice3Ref}
-                pulseInit={0.818}
-                index={3}
-              />
-              <Voice
-                pitch={pitch3}
-                setPitch={setPitch3}
-                scale={scaleOptions[scale] as ScaleName}
-                modVal={modVal(8)}
-                level={pitch3Level}
-                index={2}
-              />
-            </div>
-            <div className={styles.voiceContainer}>
-              <VoiceTypeSelector
-                voiceType={voice4Type}
-                setVoiceType={setVoice4Type}
-                voiceRef={voice4Ref}
-                fatInit={60}
-                index={4}
-              />
-              <Voice
-                pitch={pitch4}
-                setPitch={setPitch4}
-                scale={scaleOptions[scale] as ScaleName}
-                modVal={modVal(9)}
-                level={lfo1}
-                index={3}
-              />
-            </div>
-          </div>
-        </TiltContainer>
       </div>
     </PresetContext.Provider>
   )

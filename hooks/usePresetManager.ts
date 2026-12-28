@@ -122,6 +122,9 @@ export default function usePresetManager() {
     setActivePresetId(null)
   }, [activeId])
 
+  // the live patch was rewritten from outside (the hardware view): every control reads it again
+  const rehydrate = useCallback(() => setEpoch((e) => e + 1), [])
+
   const presetOptions = useMemo(() => presets.map((p) => ({ label: p.name, value: p.id })), [presets])
 
   return {
@@ -133,6 +136,7 @@ export default function usePresetManager() {
     setName,
     dirty,
     epoch,
+    rehydrate,
     loadPreset,
     savePreset,
     saveAsNew,

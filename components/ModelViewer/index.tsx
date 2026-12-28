@@ -1,19 +1,20 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { Ref, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { CONTROLS, LEDS, STEP_LEDS, indexAt, nameAt, type Cable as Patched, type HardwarePatch } from '@/synth/panel'
 import styles from './index.module.css'
 
 // Everything in public/model/ is written by one command from the product-render scene:
 //   design/renders/source/build_scene.py <data dir> <out dir> --gltf public/model/l-amb.glb
 // The model carries what this file needs to know about it as custom properties (userData): 'line' on the knob
 // materials, 'print' / 'mask' / 'ao' on the printed ones, 'grain' (powder coat strength), 'shade', 'thickness'
-// and 'tint' (frosted plastic) where they apply; on every panel part its kind, and px / py (plate mm), which
-// nothing here reads yet: they are for binding the controls to the synth.
+// and 'tint' (frosted plastic) where they apply; on every panel part its kind, and px / py (plate mm), by which
+// the controls and LEDs get their names (synth/panel.ts).
 
 const ENV_INTENSITY = 0.3
 const FILL_INTENSITY = 0.9
@@ -53,6 +54,7 @@ const GRAIN_TILE = 18 // mm of surface one repeat of the grain texture covers
 // ---------------------------------------------------------------- panel controls
 const KNOB_SWEEP = THREE.MathUtils.degToRad(300)
 const BUTTON_TRAVEL = -1.1 // mm, a latched button
+const ROCKER_TOP = -1 // the sign of a rocker's tilt with its top half pressed in
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 /** the turn about the part's own axis, straight from the quaternion (an Euler angle folds over past 90 degrees) */
 const yaw = (o: THREE.Object3D) => 2 * Math.atan2(o.quaternion.y, o.quaternion.w)
@@ -79,8 +81,9 @@ const BUTTON: ControlKind = {
 const ROCKER: ControlKind = {
   drag: false,
   cursor: 'pointer',
-  read: (o) => +(o.rotation.x > 0),
-  write: (o, v) => (o.rotation.x = (v ? 1 : -1) * Math.abs(o.rotation.x)), // keeps the throw it was modelled with
+  // 1 with the top half (HI, triangle) pressed in; keeps the throw it was modelled with
+  read: (o) => +(o.rotation.x * ROCKER_TOP > 0),
+  write: (o, v) => (o.rotation.x = (v ? 1 : -1) * ROCKER_TOP * Math.abs(o.rotation.x)),
 }
 // The sequence switch: 8 positions 45 degrees apart with end stops, as printed round it. Clockwise from lower
 // left: UP, UP/DN, DOWN, RAND, WALK, +2-1, -3+5, ? - so position 0 is 135 degrees anticlockwise of straight up.
@@ -110,7 +113,37 @@ const CONTROL_KINDS: Record<string, ControlKind> = {
   rocker: ROCKER,
 }
 /** momentary: in only while held (SHIFT, CONTROL up / down); the other push buttons latch */
-type Control = { kind: ControlKind; object: THREE.Object3D; value: number; momentary: boolean }
+type Control = { id: string; kind: ControlKind; object: THREE.Object3D; value: number; momentary: boolean }
+
+// An LED: its lens shows this much of the modelled colour unlit and fully lit (any more and the studio's white
+// light greys the blue). Lit, it also glows: the lens a pure blue, the die inside it burning out towards white.
+// The LEDs are left out of the tone mapping, which would grey a strong blue. Their light spills on the panel.
+const LED_OFF = 0.26
+const LED_ON = 0.55
+const LED_GLOW = new THREE.Color().setRGB(0.02, 0.2, 1)
+const LED_LENS = 1.6
+const LED_DIE_GLOW = new THREE.Color().setRGB(0.3, 0.6, 1)
+const LED_DIE = 2.2
+// light: on a white panel a deep blue could only darken it, and a faint deep blue reads as grey
+const LED_SPILL = new THREE.Color().setRGB(0.2, 0.6, 1)
+const LED_SPILL_SIZE = 22 // mm across, fading to nothing at its edge
+const LED_SPILL_OPACITY = 0.6
+/** a round patch of light: opaque at the centre, clear at the edge */
+function spillTexture() {
+  const size = 128
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = size
+  const ctx = canvas.getContext('2d')!
+  const fade = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
+  // a bell: no bright point in the middle and no edge to see
+  for (let i = 0; i <= 24; i++) {
+    const r = i / 24
+    fade.addColorStop(r, `rgba(255,255,255,${Math.exp(-6 * r * r) * (1 - r * r)})`)
+  }
+  ctx.fillStyle = fade
+  ctx.fillRect(0, 0, size, size)
+  return new THREE.CanvasTexture(canvas)
+}
 
 // ---------------------------------------------------------------- patch cables
 // The model names every jack (userData.jack) and says which way its signal goes (userData.dir); it also carries
@@ -125,6 +158,7 @@ type Cable = {
   ends: [Jack | null, Jack | null]
   plugs: [THREE.Mesh, THREE.Mesh]
   lead: THREE.Mesh
+  curve: THREE.CubicBezierCurve3
   bend: [THREE.Vector3, THREE.Vector3]
   swing: [THREE.Vector3, THREE.Vector3]
 }
@@ -139,6 +173,12 @@ const LEAD_DAMPING = 0.42 // 1 would be no overshoot at all
 const LEAD_STIFFNESS = (2 * Math.PI * LEAD_SWING_HZ) ** 2
 const LEAD_DRAG = 2 * LEAD_DAMPING * 2 * Math.PI * LEAD_SWING_HZ
 const LEAD_STEP = 1 / 120 // s, the longest step the spring is integrated over
+const LEAD_TOUCH = 5 // mm from a lead's centre line that the pointer counts as on it
+const LEAD_SAMPLES = 16 // places along a lead where that is tested
+// a pointer brushing a lead pushes it along: the lead takes up this much of the pointer's speed, up to a limit
+const BRUSH_GAIN = 0.9
+const BRUSH_MAX = 420 // mm/s
+const GHOST_OPACITY = 0.16 // of a see-through cable
 
 /** an output goes to an input; a mult (a passive multiple) takes either; one plug per jack; none in a closed one */
 const canPatch = (from: Jack, to: Jack) =>
@@ -164,6 +204,10 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   refused.color.setRGB(0.8, 0.05, 0.04)
   refused.transparent = true
   refused.opacity = 0.45
+  // a cable made see-through so that the panel under it can be read
+  const faint = material.clone()
+  faint.transparent = true
+  faint.opacity = GHOST_OPACITY
   const jacks: Jack[] = bores.map((bore) => ({
     id: bore.userData.jack,
     dir: bore.userData.dir,
@@ -204,10 +248,11 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   /** rebuilds the lead: out of the top of each plug and through its two handles */
   const lay = (cable: Cable) => {
     const [a, b] = cable.plugs.map((plug) => plug.position.clone().setY(plug.position.y + plugLength))
-    const curve = new THREE.CubicBezierCurve3(a, cable.bend[0], cable.bend[1], b)
+    cable.curve = new THREE.CubicBezierCurve3(a, cable.bend[0], cable.bend[1], b)
     cable.lead.geometry.dispose()
-    cable.lead.geometry = new THREE.TubeGeometry(curve, 40, LEAD_RADIUS, 8)
+    cable.lead.geometry = new THREE.TubeGeometry(cable.curve, 40, LEAD_RADIUS, 8)
   }
+  const cables = new Set<Cable>()
   // cables whose lead is still swinging
   const swinging = new Set<Cable>()
   const rest = new THREE.Vector3()
@@ -216,7 +261,75 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   const restOf = (cable: Cable, i: 0 | 1) =>
     bendRest(cable.plugs[i].position, cable.plugs[1 - i].position, plugLength, rest)
   const paint = (cable: Cable, m: THREE.Material) => {
-    for (const mesh of [cable.lead, ...cable.plugs]) mesh.material = m
+    for (const mesh of [cable.lead, ...cable.plugs]) {
+      mesh.material = m
+      mesh.castShadow = m !== faint
+    }
+  }
+  // see-through cables: all but the one under the pointer and the one in the hand
+  let ghost = false
+  let hovered: Cable | null = null
+  /** gives every cable at rest the look it should have; true if any changed */
+  const dress = () => {
+    let changed = false
+    for (const cable of cables) {
+      if (cable === carried?.cable) continue
+      const look = ghost && cable !== hovered ? faint : material
+      if (cable.lead.material !== look) {
+        paint(cable, look)
+        changed = true
+      }
+    }
+    return changed
+  }
+  const along = new THREE.Vector3()
+  /** the lead that a ray (world space) passes closest to, within reach: which cable, and how far along it */
+  const leadAt = (ray: THREE.Ray) => {
+    local.copy(ray).applyMatrix4(toPanel.copy(panel.matrixWorld).invert())
+    let found: { cable: Cable; t: number; height: number } | null = null
+    let nearest = LEAD_TOUCH ** 2
+    for (const cable of cables) {
+      if (cable === carried?.cable) continue
+      for (let i = 0; i <= LEAD_SAMPLES; i++) {
+        const d = local.distanceSqToPoint(cable.curve.getPoint(i / LEAD_SAMPLES, along))
+        if (d < nearest) {
+          nearest = d
+          found = { cable, t: i / LEAD_SAMPLES, height: along.y }
+        }
+      }
+    }
+    return found
+  }
+  // where the pointer last was, for the speed of a brush
+  const lastRay = new THREE.Ray()
+  let lastTime = 0
+  const push = new THREE.Vector3()
+
+  /** a new cable with both its plugs at `jack`, one of them in it */
+  const string = (jack: Jack): Cable => {
+    const [a, b] = [part(plugGeometry), part(plugGeometry)]
+    a.position.copy(jack.position)
+    b.position.copy(jack.position)
+    const bend = bendRest(a.position, b.position, plugLength, new THREE.Vector3())
+    const cable: Cable = {
+      ends: [jack, null],
+      plugs: [a, b],
+      lead: part(new THREE.BufferGeometry()),
+      curve: new THREE.CubicBezierCurve3(),
+      bend: [bend, bend.clone()],
+      swing: [new THREE.Vector3(), new THREE.Vector3()],
+    }
+    jack.cable = cable
+    cables.add(cable)
+    return cable
+  }
+  const remove = (cable: Cable) => {
+    for (const end of cable.ends) if (end) end.cable = null
+    cables.delete(cable)
+    swinging.delete(cable)
+    if (hovered === cable) hovered = null
+    panel.remove(cable.lead, ...cable.plugs)
+    cable.lead.geometry.dispose()
   }
 
   // the plug in the user's hand: `end` of `cable`, whose other end stands in `from`; `over` is the jack it
@@ -233,22 +346,10 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
         end = cable.ends[0] === jack ? 0 : 1
         cable.ends[end] = null
         jack.cable = null
-      } else {
-        const [a, b] = [part(plugGeometry), part(plugGeometry)]
-        a.position.copy(jack.position)
-        b.position.copy(jack.position)
-        const bend = bendRest(a.position, b.position, plugLength, new THREE.Vector3())
-        cable = {
-          ends: [jack, null],
-          plugs: [a, b],
-          lead: part(new THREE.BufferGeometry()),
-          bend: [bend, bend.clone()],
-          swing: [new THREE.Vector3(), new THREE.Vector3()],
-        }
-        jack.cable = cable
-      }
+      } else cable = string(jack)
       const from = cable.ends[1 - end]!
       carried = { cable, end, from, over: null }
+      paint(cable, material)
     },
     /**
      * Moves the carried plug under the pointer. `refused`: it is held over a jack that it may not go into;
@@ -273,18 +374,73 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     },
     /** lets the carried plug go: into the jack under it, or else the cable is taken away */
     drop() {
-      const { cable, end, from, over } = carried!
+      const { cable, end, over } = carried!
       carried = null
       paint(cable, material)
       if (over) {
         cable.ends[end] = over
         over.cable = cable
-      } else {
-        from.cable = null
-        swinging.delete(cable)
-        panel.remove(cable.lead, ...cable.plugs)
-        cable.lead.geometry.dispose()
+      } else remove(cable)
+      dress()
+    },
+    /** see-through cables on or off; true if there is something new to draw */
+    setGhost(on: boolean) {
+      ghost = on
+      return dress()
+    },
+    /**
+     * The pointer passes over the panel with nothing in hand (`now` in seconds; no ray: it has left). The cable
+     * under it shows solid, and a lead it brushes across is pushed along. True if there is something new to draw.
+     */
+    brush(ray: THREE.Ray | null, now: number) {
+      const touched = ray && leadAt(ray)
+      const over = touched?.cable ?? (ray && jackAt(ray)?.cable) ?? null
+      let changed = false
+      if (over !== hovered) {
+        hovered = over
+        changed = dress()
       }
+      const dt = now - lastTime
+      if (touched && dt > 0 && dt < 0.1) {
+        // the pointer's speed across the lead, at the lead's height
+        const here = onPanel(ray, touched.height)
+        const was = here && push.copy(here) && onPanel(lastRay, touched.height)
+        if (was) {
+          push
+            .sub(was)
+            .multiplyScalar(BRUSH_GAIN / dt)
+            .clampLength(0, BRUSH_MAX)
+          const { cable, t } = touched
+          cable.swing[0].addScaledVector(push, 1 - t).clampLength(0, BRUSH_MAX)
+          cable.swing[1].addScaledVector(push, t).clampLength(0, BRUSH_MAX)
+          swinging.add(cable)
+          changed = true
+        }
+      }
+      if (ray) {
+        lastRay.copy(ray)
+        lastTime = now
+      } else lastTime = 0
+      return changed
+    },
+    /** the cables with both ends in a jack, as pairs of jack names */
+    patched(): Patched[] {
+      return [...cables].flatMap(({ ends: [a, b] }): Patched[] => (a && b ? [[a.id, b.id]] : []))
+    },
+    /** replaces every cable; nothing may be carried meanwhile */
+    patch(pairs: Patched[]) {
+      for (const cable of [...cables]) remove(cable)
+      for (const pair of pairs) {
+        const [a, b] = pair.map((id) => jacks.find((jack) => jack.id === id))
+        if (!a || !b || a.cable || b.cable) continue
+        const cable = string(a)
+        cable.ends[1] = b
+        b.cable = cable
+        cable.plugs[1].position.copy(b.position)
+        for (const i of [0, 1] as const) cable.bend[i].copy(restOf(cable, i))
+        lay(cable)
+      }
+      dress()
     },
     /** moves the swinging leads on by dt seconds; true if any lead was redrawn */
     settle(dt: number) {
@@ -317,6 +473,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     dispose() {
       plugGeometry.dispose()
       refused.dispose()
+      faint.dispose()
     },
   }
 }
@@ -609,9 +766,43 @@ function studioEnvironment(renderer: THREE.WebGLRenderer) {
   return texture
 }
 
-export default function ModelViewer() {
+export type ModelViewerHandle = {
+  /** sets every control and cable; before the model has loaded, it is kept for when it has */
+  setPatch(patch: HardwarePatch): void
+  /** lights the LEDs: levels 0..1 in the order of LEDS, with the sequencer's step in place of the eight step LEDs */
+  setLeds(levels: ArrayLike<number> | null): void
+}
+type ModelViewerProps = {
+  handle?: Ref<ModelViewerHandle>
+  /** the user moved a control (momentary buttons: 1 on press, 0 on release) */
+  onControl?: (id: string, value: number) => void
+  /** the user plugged or pulled a cable: the cables now in place */
+  onCables?: (cables: Patched[]) => void
+  /** cables see-through, but for the one under the pointer */
+  ghostCables?: boolean
+}
+
+export default function ModelViewer({ handle, onControl, onCables, ghostCables = false }: ModelViewerProps) {
   const mount = useRef<HTMLDivElement>(null)
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const handlers = useRef({ onControl, onCables })
+  handlers.current = { onControl, onCables }
+  // filled in by the effect below once the model is in; until then a patch waits in `pending`
+  const live = useRef<(ModelViewerHandle & { setGhost(on: boolean): void }) | null>(null)
+  const pending = useRef<HardwarePatch | null>(null)
+  // once the model is in (status), and whenever the choice changes
+  useEffect(() => {
+    live.current?.setGhost(ghostCables)
+  }, [ghostCables, status])
+  // made once: a new handle is handed the whole patch again, which would take a cable out of the hand
+  useImperativeHandle(
+    handle,
+    () => ({
+      setPatch: (patch) => (live.current ? live.current.setPatch(patch) : (pending.current = patch)),
+      setLeds: (levels) => live.current?.setLeds(levels),
+    }),
+    []
+  )
 
   useEffect(() => {
     const el = mount.current
@@ -793,6 +984,8 @@ export default function ModelViewer() {
     ro.observe(el)
 
     // ------------------------------------------------------------ model
+    const spillShape = new THREE.PlaneGeometry(LED_SPILL_SIZE, LED_SPILL_SIZE)
+    const spillMap = spillTexture()
     const pickable: THREE.Object3D[] = []
     const metals: THREE.MeshStandardMaterial[] = []
     const textures = new THREE.TextureLoader()
@@ -820,6 +1013,9 @@ export default function ModelViewer() {
         const done = new Set<THREE.Material>()
         const bores: THREE.Object3D[] = [] // the jacks, for patching
         let plug: THREE.Mesh | undefined // the one plug the model carries, copied for every cable end
+        const named = new Map<string, Control>()
+        const leds: { material: THREE.MeshStandardMaterial; lit: THREE.Color; glow: number }[][] = LEDS.map(() => [])
+        const spills: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>[] = []
         model.traverse((o) => {
           const mesh = o as THREE.Mesh
           if (!mesh.isMesh) return
@@ -828,8 +1024,10 @@ export default function ModelViewer() {
           mesh.receiveShadow = true
           mesh.castShadow = !mesh.userData.noShadow
           const kind = CONTROL_KINDS[mesh.userData.kind]
+          const { px, py } = mesh.userData
           if (kind) {
             const control: Control = {
+              id: nameAt(CONTROLS, px, py) ?? '',
               kind,
               object: mesh,
               value: kind.read(mesh),
@@ -837,6 +1035,7 @@ export default function ModelViewer() {
             }
             mesh.userData.control = control
             pickable.push(mesh)
+            named.set(control.id, control)
           }
 
           const mat = mesh.material as THREE.MeshPhysicalMaterial
@@ -875,6 +1074,41 @@ export default function ModelViewer() {
           if (thickness) mat.thickness = thickness
           if (tint) mat.color.setRGB(tint[0], tint[1], tint[2])
         })
+        // each LED gets its own copy of its two materials (lens and die), dark until it is lit
+        model.traverse((o) => {
+          const mesh = o as THREE.Mesh
+          const [, shape, die] = /^(r?led)(_core)?$/.exec(mesh.userData.kind ?? '') ?? []
+          const led = shape ? indexAt(LEDS, mesh.userData.px, mesh.userData.py) : -1
+          if (led < 0) return
+          const material = (mesh.material as THREE.MeshStandardMaterial).clone()
+          material.emissive.copy(die ? LED_DIE_GLOW : LED_GLOW)
+          material.emissiveIntensity = 0
+          material.toneMapped = false
+          const lit = die ? LED_GLOW.clone().lerp(material.color, 0.3) : material.color.clone()
+          material.color.copy(lit).multiplyScalar(LED_OFF)
+          mesh.material = material
+          mesh.userData.led = true
+          leds[led].push({ material, lit, glow: die ? LED_DIE : LED_LENS })
+          if (die) return
+          // its light on the panel: a soft blue patch lying on the surface round it
+          const spill = new THREE.Mesh(
+            spillShape,
+            new THREE.MeshBasicMaterial({
+              map: spillMap,
+              color: LED_SPILL,
+              transparent: true,
+              opacity: 0,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+          spill.rotation.x = -Math.PI / 2
+          spill.position.set(mesh.position.x, 0.2, mesh.position.z)
+          spill.visible = false
+          spill.userData.led = true
+          spills[led] = spill
+          mesh.parent?.add(spill) // not visited by this traverse, which took its count of children already
+        })
 
         // The fixed hardware (nuts, bushings, screws, jack bodies, feet: most of the meshes) is merged. Held back:
         // the controls and what rides on them, and materials that are layered or shaded in the part's own space.
@@ -883,8 +1117,45 @@ export default function ModelViewer() {
         const moves = (o: THREE.Object3D | null): boolean => !!o && (!!o.userData.control || moves(o.parent))
         mergeStatic(model, (mesh) => {
           const mat = mesh.material as THREE.MeshPhysicalMaterial
-          return moves(mesh) || mat.userData.decal || mat.userData.patched || mat.transmission > 0
+          return moves(mesh) || mesh.userData.led || mat.userData.decal || mat.userData.patched || mat.transmission > 0
         })
+
+        const setPatch = (patch: HardwarePatch) => {
+          for (const [id, value] of Object.entries(patch.controls)) {
+            const control = named.get(id)
+            if (!control) continue
+            control.value = value
+            control.kind.write(control.object, value)
+          }
+          patchbay?.patch(patch.cables)
+          redraw()
+        }
+        live.current = {
+          setPatch,
+          setGhost(on) {
+            if (patchbay?.setGhost(on)) invalidate()
+          },
+          setLeds(levels) {
+            let changed = false
+            leds.forEach((parts, i) => {
+              const level = !levels ? 0 : i < STEP_LEDS ? levels[i] : +(levels[STEP_LEDS] === i - STEP_LEDS)
+              for (const { material, lit, glow } of parts) {
+                if (Math.abs(material.emissiveIntensity - level * glow) < 0.004 * glow) continue
+                material.emissiveIntensity = level * glow
+                material.color.copy(lit).multiplyScalar(LED_OFF + (LED_ON - LED_OFF) * level)
+                changed = true
+              }
+              const spill = spills[i]
+              if (spill) {
+                spill.material.opacity = LED_SPILL_OPACITY * level
+                spill.visible = level > 0.01
+              }
+            })
+            if (changed) invalidate()
+          },
+        }
+        if (pending.current) setPatch(pending.current)
+        pending.current = null
 
         // centre it over the origin, feet on the floor
         const box = new THREE.Box3().setFromObject(model)
@@ -936,10 +1207,14 @@ export default function ModelViewer() {
       const first = ray.intersectObjects(pickable, false)[0]
       return first ? (first.object.userData.control as Control) : null
     }
+    /** the user's doing: the control is set and the page is told */
     const setValue = (c: Control, v: number) => {
-      c.value = v
       c.kind.write(c.object, v)
       redraw()
+      const value = c.kind.drag ? c.kind.read(c.object) : v // as it settled: the sequence switch has detents
+      if (value === c.value) return
+      c.value = value
+      handlers.current.onControl?.(c.id, value)
     }
     /** what the pressed pointer is doing: turning or pressing a control, or carrying a plug. One at a time. */
     let gesture: { move(e: PointerEvent): void; end(): void } | null = null
@@ -968,7 +1243,10 @@ export default function ModelViewer() {
         canvas.style.cursor = refused ? 'not-allowed' : 'grabbing'
         if (changed) redraw()
       }
+      const tell = () => handlers.current.onCables?.(bay.patched())
+      const lifted = !!jack.cable
       bay.grab(jack)
+      if (lifted) tell() // a plug pulled out: that connection is gone already
       move(e)
       return {
         move,
@@ -976,6 +1254,7 @@ export default function ModelViewer() {
           bay.drop()
           canvas.style.cursor = ''
           redraw()
+          tell()
         },
       }
     }
@@ -999,9 +1278,14 @@ export default function ModelViewer() {
     const move = (e: PointerEvent) => {
       if (gesture) {
         if (e.pointerId === pointer) gesture.move(e)
-      } else if (e.pointerType === 'mouse' && !e.buttons)
+      } else if (e.pointerType === 'mouse' && !e.buttons) {
         // hover cursor; not while a button is held, which is an orbit drag
         canvas.style.cursor = hit(e)?.kind.cursor ?? (openJack() ? 'pointer' : '')
+        if (patchbay?.brush(ray.ray, e.timeStamp / 1000)) redraw()
+      }
+    }
+    const leave = () => {
+      if (!gesture && patchbay?.brush(null, 0)) redraw()
     }
     const up = (e: PointerEvent) => {
       if (!gesture || e.pointerId !== pointer) return
@@ -1015,6 +1299,7 @@ export default function ModelViewer() {
     canvas.addEventListener('pointerup', up)
     canvas.addEventListener('wheel', takeView, { capture: true, passive: true })
     canvas.addEventListener('pointercancel', up)
+    canvas.addEventListener('pointerleave', leave)
 
     resize()
 
@@ -1028,6 +1313,9 @@ export default function ModelViewer() {
       canvas.removeEventListener('pointerup', up)
       canvas.removeEventListener('wheel', takeView, { capture: true })
       canvas.removeEventListener('pointercancel', up)
+      canvas.removeEventListener('pointerleave', leave)
+      live.current = null
+      spillMap.dispose()
       controls.dispose()
       draco.dispose()
       patchbay?.dispose()

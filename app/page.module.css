@@ -447,3 +447,69 @@
   top: 107.5px;
   left: 1156.5px;
 }
+
+/* the hardware view: the 3D model fills the window (it is not part of the scaled page), under the page's header */
+.hardware {
+  position: fixed;
+  inset: 0;
+  z-index: 1; /* over the page, whose mountain is its backdrop */
+  color: var(--secondary-color);
+}
+
+.hardwareBar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+  pointer-events: none;
+}
+
+/* the other view, as an icon beside the link icon */
+.viewToggle {
+  display: flex;
+  margin-top: -8px;
+  padding: 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  pointer-events: all;
+  transition: opacity 0.15s;
+}
+
+.viewToggle:hover {
+  opacity: 0.6;
+}
+
+/* the cable icon while the cables are see-through */
+.viewToggle.dim {
+  opacity: 0.4;
+}
+
+.hardwareModel {
+  position: absolute;
+  inset: 0;
+  transition:
+    opacity var(--leave-time) ease-in,
+    transform var(--leave-time) ease-in;
+}
+
+/* leaving: the synth sinks away while the tree comes back under it; the header stays until the tree's is there */
+.hardware.leaving {
+  pointer-events: none;
+}
+
+.hardware.leaving .hardwareModel {
+  opacity: 0;
+  transform: translateY(6%) scale(0.9);
+}
+
+.treeLayer {
+  position: absolute;
+  inset: 0;
+  transition: opacity 0.35s ease-in-out;
+}
+
+/* (and inert, in the markup) */
+.treeLayer.away {
+  opacity: 0;
+}

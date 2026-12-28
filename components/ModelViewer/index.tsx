@@ -112,6 +112,212 @@ const CONTROL_KINDS: Record<string, ControlKind> = {
 /** momentary: in only while held (SHIFT, CONTROL up / down); the other push buttons latch */
 type Control = { kind: ControlKind; object: THREE.Object3D; value: number; momentary: boolean }
 
+// ---------------------------------------------------------------- patch cables
+// The model names every jack (userData.jack) and says which way its signal goes (userData.dir); it also carries
+// one plug, which is copied for each end of a cable. Everything here is in the panel's own space: mm, y up from
+// the panel's surface.
+/** `id`: the jack's name on the board, for binding the patch to the synth; nothing here reads it yet */
+type Jack = { id: string; dir: 'in' | 'out' | 'mult'; position: THREE.Vector3; cable: Cable | null }
+/** `bend`: the lead's two bezier handles, which swing after the plugs on springs; `swing`: their velocities */
+type Cable = {
+  ends: [Jack | null, Jack | null]
+  plugs: [THREE.Mesh, THREE.Mesh]
+  lead: THREE.Mesh
+  bend: [THREE.Vector3, THREE.Vector3]
+  swing: [THREE.Vector3, THREE.Vector3]
+}
+const JACK_REACH = 6.5 // mm from a jack's centre that still counts as on it
+const JACK_SNAP = 9 // the same for a plug being carried
+const JACK_TOP = 3 // mm above the panel: the height at which the pointer is taken to touch a jack
+const PLUG_HOVER = 24 // mm above the panel that a carried plug floats: clear of the knobs
+const LEAD_RADIUS = 1.5
+// the lead's springiness: how fast it swings (the spring's natural frequency) and how soon it settles
+const LEAD_SWING_HZ = 2.6
+const LEAD_DAMPING = 0.42 // 1 would be no overshoot at all
+const LEAD_STIFFNESS = (2 * Math.PI * LEAD_SWING_HZ) ** 2
+const LEAD_DRAG = 2 * LEAD_DAMPING * 2 * Math.PI * LEAD_SWING_HZ
+const LEAD_STEP = 1 / 120 // s, the longest step the spring is integrated over
+
+/** an output goes to an input; a mult (a passive multiple) takes either; one plug per jack */
+const canPatch = (from: Jack, to: Jack) =>
+  from !== to && !to.cable && (from.dir === 'mult' || to.dir === 'mult' || from.dir !== to.dir)
+
+/** where the lead's handle above the plug at `from` rests: straight up, higher the further apart the plugs are */
+const bendRest = (from: THREE.Vector3, to: THREE.Vector3, plugLength: number, out: THREE.Vector3) =>
+  out.copy(from).setY(from.y + plugLength + 16 + 0.32 * from.distanceTo(to))
+
+/**
+ * The jacks of a model and the cables between them. `bores` are the model's jack meshes (userData.jack and .dir),
+ * `template` its one plug; null if it has no jacks.
+ */
+function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
+  const panel = bores[0]?.parent
+  if (!panel) return null
+  const plugGeometry = template.geometry
+  plugGeometry.computeBoundingBox()
+  const plugLength = plugGeometry.boundingBox!.max.y
+  const material = template.material as THREE.MeshStandardMaterial
+  // a plug held over a jack it may not go into
+  const refused = material.clone()
+  refused.color.setRGB(0.8, 0.05, 0.04)
+  refused.transparent = true
+  refused.opacity = 0.45
+  const jacks: Jack[] = bores.map((bore) => ({
+    id: bore.userData.jack,
+    dir: bore.userData.dir,
+    position: new THREE.Vector3(bore.position.x, 0, bore.position.z),
+    cable: null,
+  }))
+
+  const local = new THREE.Ray()
+  const toPanel = new THREE.Matrix4()
+  const level = new THREE.Plane(new THREE.Vector3(0, 1, 0))
+  const point = new THREE.Vector3()
+  /** where a ray (world space) crosses the plane `height` mm above the panel */
+  const onPanel = (ray: THREE.Ray, height: number) => {
+    level.constant = -height
+    return local.copy(ray).applyMatrix4(toPanel.copy(panel.matrixWorld).invert()).intersectPlane(level, point)
+  }
+  const jackAt = (ray: THREE.Ray, reach = JACK_REACH) => {
+    const p = onPanel(ray, JACK_TOP)
+    let nearest: Jack | null = null
+    if (p)
+      for (const jack of jacks) {
+        const d = Math.hypot(jack.position.x - p.x, jack.position.z - p.z)
+        if (d < reach) {
+          reach = d
+          nearest = jack
+        }
+      }
+    return nearest
+  }
+
+  const part = (geometry: THREE.BufferGeometry) => {
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.castShadow = mesh.receiveShadow = true
+    panel.add(mesh)
+    return mesh
+  }
+  /** rebuilds the lead: out of the top of each plug and through its two handles */
+  const lay = (cable: Cable) => {
+    const [a, b] = cable.plugs.map((plug) => plug.position.clone().setY(plug.position.y + plugLength))
+    const curve = new THREE.CubicBezierCurve3(a, cable.bend[0], cable.bend[1], b)
+    cable.lead.geometry.dispose()
+    cable.lead.geometry = new THREE.TubeGeometry(curve, 40, LEAD_RADIUS, 8)
+  }
+  // cables whose lead is still swinging
+  const swinging = new Set<Cable>()
+  const rest = new THREE.Vector3()
+  const pull = new THREE.Vector3()
+  /** sets `rest` to where handle i of the cable's lead comes to rest */
+  const restOf = (cable: Cable, i: 0 | 1) =>
+    bendRest(cable.plugs[i].position, cable.plugs[1 - i].position, plugLength, rest)
+  const paint = (cable: Cable, m: THREE.Material) => {
+    for (const mesh of [cable.lead, ...cable.plugs]) mesh.material = m
+  }
+
+  // the plug in the user's hand: `end` of `cable`, whose other end stands in `from`; `over` is the jack it
+  // would go into if let go now
+  let carried: { cable: Cable; end: 0 | 1; from: Jack; over: Jack | null } | null = null
+
+  return {
+    jackAt,
+    /** lifts the plug out of a jack, or starts a new cable from an empty one; the pointer carries the free end */
+    grab(jack: Jack) {
+      let cable = jack.cable
+      let end: 0 | 1 = 1
+      if (cable) {
+        end = cable.ends[0] === jack ? 0 : 1
+        cable.ends[end] = null
+        jack.cable = null
+      } else {
+        const [a, b] = [part(plugGeometry), part(plugGeometry)]
+        a.position.copy(jack.position)
+        b.position.copy(jack.position)
+        const bend = bendRest(a.position, b.position, plugLength, new THREE.Vector3())
+        cable = {
+          ends: [jack, null],
+          plugs: [a, b],
+          lead: part(new THREE.BufferGeometry()),
+          bend: [bend, bend.clone()],
+          swing: [new THREE.Vector3(), new THREE.Vector3()],
+        }
+        jack.cable = cable
+      }
+      const from = cable.ends[1 - end]!
+      carried = { cable, end, from, over: null }
+    },
+    /**
+     * Moves the carried plug under the pointer. `refused`: it is held over a jack that it may not go into;
+     * `changed`: there is something new to draw.
+     */
+    carry(ray: THREE.Ray) {
+      const { cable, end, from } = carried!
+      const target = jackAt(ray, JACK_SNAP)
+      const over = target && canPatch(from, target) ? target : null
+      const at = over?.position ?? onPanel(ray, PLUG_HOVER)
+      const refuse = !!target && !over && target !== from
+      const look = refuse ? refused : material
+      const plug = cable.plugs[end]
+      const changed = (!!at && !at.equals(plug.position)) || cable.lead.material !== look
+      carried!.over = over
+      if (changed) {
+        if (at) plug.position.copy(at)
+        paint(cable, look)
+        swinging.add(cable)
+      }
+      return { refused: refuse, changed }
+    },
+    /** lets the carried plug go: into the jack under it, or else the cable is taken away */
+    drop() {
+      const { cable, end, from, over } = carried!
+      carried = null
+      paint(cable, material)
+      if (over) {
+        cable.ends[end] = over
+        over.cable = cable
+      } else {
+        from.cable = null
+        swinging.delete(cable)
+        panel.remove(cable.lead, ...cable.plugs)
+        cable.lead.geometry.dispose()
+      }
+    },
+    /** moves the swinging leads on by dt seconds; true if any lead was redrawn */
+    settle(dt: number) {
+      const redrawn = swinging.size > 0
+      for (const cable of swinging) {
+        for (let left = dt; left > 0; left -= LEAD_STEP) {
+          const h = Math.min(left, LEAD_STEP)
+          for (const i of [0, 1] as const) {
+            pull
+              .subVectors(restOf(cable, i), cable.bend[i])
+              .multiplyScalar(LEAD_STIFFNESS)
+              .addScaledVector(cable.swing[i], -LEAD_DRAG)
+            cable.swing[i].addScaledVector(pull, h)
+            cable.bend[i].addScaledVector(cable.swing[i], h)
+          }
+        }
+        let moving = false
+        for (const i of [0, 1] as const) {
+          if (cable.swing[i].lengthSq() > 1 || cable.bend[i].distanceToSquared(restOf(cable, i)) > 0.01) moving = true
+          else {
+            cable.bend[i].copy(rest)
+            cable.swing[i].setScalar(0)
+          }
+        }
+        lay(cable)
+        if (!moving) swinging.delete(cable) // drawn once more at rest, by this last frame
+      }
+      return redrawn
+    },
+    dispose() {
+      plugGeometry.dispose()
+      refused.dispose()
+    },
+  }
+}
+
 // ---------------------------------------------------------------- shader parts
 type Edit = (src: string) => string
 const after =
@@ -485,6 +691,8 @@ export default function ModelViewer() {
     let dirty = false
     let rest = 0
     let moving = false // the view, as opposed to a knob
+    let patchbay: ReturnType<typeof createPatchbay> = null
+    let lastFrame = 0
     /** true if it changed anything */
     const setRatio = (ratio: number) => {
       if (renderer.getPixelRatio() === ratio) return false
@@ -525,6 +733,10 @@ export default function ModelViewer() {
         if (t < INTRO_DONE) raf = requestAnimationFrame(frame)
         else intro = null
       }
+      // patch leads swing on after their plugs: they keep the frames coming until they have settled
+      const now = performance.now()
+      if (patchbay?.settle(Math.min((now - lastFrame) / 1000, 1 / 30))) redraw()
+      lastFrame = now
       controls.update()
       if (!dirty) return
       dirty = false
@@ -539,6 +751,11 @@ export default function ModelViewer() {
     const invalidate = () => {
       dirty = true
       if (!raf) raf = requestAnimationFrame(frame)
+    }
+    /** something on the panel moved */
+    const redraw = () => {
+      updateShadows()
+      invalidate()
     }
     // the studio stays put relative to the viewer, as in the renders: orbiting turns the synth under fixed lights,
     // so the shading and the cast shadows move across it
@@ -598,9 +815,13 @@ export default function ModelViewer() {
         draco.dispose() // the decoder's workers are not needed again
         const model = gltf.scene
         const done = new Set<THREE.Material>()
+        const bores: THREE.Object3D[] = [] // the jacks, for patching
+        let plug: THREE.Mesh | undefined // the one plug the model carries, copied for every cable end
         model.traverse((o) => {
           const mesh = o as THREE.Mesh
           if (!mesh.isMesh) return
+          if (mesh.userData.jack) bores.push(mesh)
+          if (mesh.userData.kind === 'plug') plug = mesh
           mesh.receiveShadow = true
           mesh.castShadow = !mesh.userData.noShadow
           const kind = CONTROL_KINDS[mesh.userData.kind]
@@ -654,6 +875,8 @@ export default function ModelViewer() {
 
         // The fixed hardware (nuts, bushings, screws, jack bodies, feet: most of the meshes) is merged. Held back:
         // the controls and what rides on them, and materials that are layered or shaded in the part's own space.
+        if (plug) patchbay = createPatchbay(bores, plug)
+        plug?.removeFromParent()
         const moves = (o: THREE.Object3D | null): boolean => !!o && (!!o.userData.control || moves(o.parent))
         mergeStatic(model, (mesh) => {
           const mat = mesh.material as THREE.MeshPhysicalMaterial
@@ -696,49 +919,88 @@ export default function ModelViewer() {
         if (!disposed) setStatus('error')
       })
 
-    // ------------------------------------------------------------ turning knobs, pressing switches
+    // ------------------------------------------------------------ turning knobs, pressing switches, patching
     const ray = new THREE.Raycaster()
     const ptr = new THREE.Vector2()
-    const hit = (e: PointerEvent): Control | null => {
+    const aim = (e: PointerEvent) => {
       const r = canvas.getBoundingClientRect()
       ptr.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
       ray.setFromCamera(ptr, camera)
+    }
+    /** the control under the pointer; leaves `ray` aimed there */
+    const hit = (e: PointerEvent): Control | null => {
+      aim(e)
       const first = ray.intersectObjects(pickable, false)[0]
       return first ? (first.object.userData.control as Control) : null
     }
     const setValue = (c: Control, v: number) => {
       c.value = v
       c.kind.write(c.object, v)
-      updateShadows()
-      invalidate()
+      redraw()
     }
-    let active: { control: Control; y: number; start: number; moved: boolean } | null = null
+    /** what the pressed pointer is doing: turning or pressing a control, or carrying a plug. One at a time. */
+    let gesture: { move(e: PointerEvent): void; end(): void } | null = null
+    let pointer = 0 // the id of the pointer whose gesture it is: other fingers are ignored meanwhile
+    const workControl = (control: Control, e: PointerEvent): typeof gesture => {
+      const y = e.clientY
+      const start = control.value
+      let moved = false
+      if (control.momentary) setValue(control, 1)
+      return {
+        move(e) {
+          const dy = y - e.clientY
+          if (Math.abs(dy) > 3) moved = true
+          if (control.kind.drag) setValue(control, THREE.MathUtils.clamp(start + dy / 220, 0, 1))
+        },
+        end() {
+          if (control.momentary) setValue(control, 0)
+          else if (!moved && !control.kind.drag) setValue(control, control.value ? 0 : 1)
+        },
+      }
+    }
+    const carryPlug = (bay: NonNullable<typeof patchbay>, jack: Jack, e: PointerEvent): typeof gesture => {
+      const move = (e: PointerEvent) => {
+        aim(e)
+        const { refused, changed } = bay.carry(ray.ray)
+        canvas.style.cursor = refused ? 'not-allowed' : 'grabbing'
+        if (changed) redraw()
+      }
+      bay.grab(jack)
+      move(e)
+      return {
+        move,
+        end() {
+          bay.drop()
+          canvas.style.cursor = ''
+          redraw()
+        },
+      }
+    }
     const down = (e: PointerEvent) => {
       takeView()
+      if (gesture) return
       const control = hit(e)
-      if (!control) return
-      active = { control, y: e.clientY, start: control.value, moved: false }
-      if (control.momentary) setValue(control, 1)
+      const jack = control ? null : patchbay?.jackAt(ray.ray)
+      if (control) gesture = workControl(control, e)
+      else if (jack) gesture = carryPlug(patchbay!, jack, e)
+      else return
+      pointer = e.pointerId
       controls.enabled = false
-      canvas.setPointerCapture(e.pointerId)
+      canvas.setPointerCapture(pointer)
     }
     const move = (e: PointerEvent) => {
-      if (!active) {
+      if (gesture) {
+        if (e.pointerId === pointer) gesture.move(e)
+      } else if (e.pointerType === 'mouse' && !e.buttons)
         // hover cursor; not while a button is held, which is an orbit drag
-        if (e.pointerType === 'mouse' && !e.buttons) canvas.style.cursor = hit(e)?.kind.cursor ?? ''
-        return
-      }
-      const dy = active.y - e.clientY
-      if (Math.abs(dy) > 3) active.moved = true
-      if (active.control.kind.drag) setValue(active.control, THREE.MathUtils.clamp(active.start + dy / 220, 0, 1))
+        canvas.style.cursor = hit(e)?.kind.cursor ?? (patchbay?.jackAt(ray.ray) ? 'pointer' : '')
     }
     const up = (e: PointerEvent) => {
-      if (!active) return
-      if (active.control.momentary) setValue(active.control, 0)
-      else if (!active.moved && !active.control.kind.drag) setValue(active.control, active.control.value ? 0 : 1)
-      active = null
+      if (!gesture || e.pointerId !== pointer) return
+      gesture.end()
+      gesture = null
       controls.enabled = true
-      canvas.releasePointerCapture(e.pointerId)
+      canvas.releasePointerCapture(pointer)
     }
     canvas.addEventListener('pointerdown', down, { capture: true })
     canvas.addEventListener('pointermove', move)
@@ -760,6 +1022,7 @@ export default function ModelViewer() {
       canvas.removeEventListener('pointercancel', up)
       controls.dispose()
       draco.dispose()
+      patchbay?.dispose()
       disposeMeshes(scene)
       envMap.dispose()
       renderer.dispose()

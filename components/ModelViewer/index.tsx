@@ -116,8 +116,10 @@ type Control = { kind: ControlKind; object: THREE.Object3D; value: number; momen
 // The model names every jack (userData.jack) and says which way its signal goes (userData.dir); it also carries
 // one plug, which is copied for each end of a cable. Everything here is in the panel's own space: mm, y up from
 // the panel's surface.
-/** `id`: the jack's name on the board, for binding the patch to the synth; nothing here reads it yet */
-type Jack = { id: string; dir: 'in' | 'out' | 'mult'; position: THREE.Vector3; cable: Cable | null }
+/** `id`: the jack's name on the board; `closed`: not for patching here */
+type Jack = { id: string; dir: 'in' | 'out' | 'mult'; position: THREE.Vector3; cable: Cable | null; closed: boolean }
+// the line inputs (the global one and one per voice) take outside audio, which the site has none of
+const CLOSED_JACKS = new Set(['line_in', 'in_1', 'in_2', 'in_3', 'in_4'])
 /** `bend`: the lead's two bezier handles, which swing after the plugs on springs; `swing`: their velocities */
 type Cable = {
   ends: [Jack | null, Jack | null]
@@ -138,9 +140,9 @@ const LEAD_STIFFNESS = (2 * Math.PI * LEAD_SWING_HZ) ** 2
 const LEAD_DRAG = 2 * LEAD_DAMPING * 2 * Math.PI * LEAD_SWING_HZ
 const LEAD_STEP = 1 / 120 // s, the longest step the spring is integrated over
 
-/** an output goes to an input; a mult (a passive multiple) takes either; one plug per jack */
+/** an output goes to an input; a mult (a passive multiple) takes either; one plug per jack; none in a closed one */
 const canPatch = (from: Jack, to: Jack) =>
-  from !== to && !to.cable && (from.dir === 'mult' || to.dir === 'mult' || from.dir !== to.dir)
+  from !== to && !to.cable && !to.closed && (from.dir === 'mult' || to.dir === 'mult' || from.dir !== to.dir)
 
 /** where the lead's handle above the plug at `from` rests: straight up, higher the further apart the plugs are */
 const bendRest = (from: THREE.Vector3, to: THREE.Vector3, plugLength: number, out: THREE.Vector3) =>
@@ -167,6 +169,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     dir: bore.userData.dir,
     position: new THREE.Vector3(bore.position.x, 0, bore.position.z),
     cable: null,
+    closed: CLOSED_JACKS.has(bore.userData.jack),
   }))
 
   const local = new THREE.Ray()
@@ -976,11 +979,16 @@ export default function ModelViewer() {
         },
       }
     }
+    /** the jack under the pointer that `aim` or `hit` last took, if a cable may start there */
+    const openJack = () => {
+      const jack = patchbay?.jackAt(ray.ray)
+      return jack && !jack.closed ? jack : null
+    }
     const down = (e: PointerEvent) => {
       takeView()
       if (gesture) return
       const control = hit(e)
-      const jack = control ? null : patchbay?.jackAt(ray.ray)
+      const jack = control ? null : openJack()
       if (control) gesture = workControl(control, e)
       else if (jack) gesture = carryPlug(patchbay!, jack, e)
       else return
@@ -993,7 +1001,7 @@ export default function ModelViewer() {
         if (e.pointerId === pointer) gesture.move(e)
       } else if (e.pointerType === 'mouse' && !e.buttons)
         // hover cursor; not while a button is held, which is an orbit drag
-        canvas.style.cursor = hit(e)?.kind.cursor ?? (patchbay?.jackAt(ray.ray) ? 'pointer' : '')
+        canvas.style.cursor = hit(e)?.kind.cursor ?? (openJack() ? 'pointer' : '')
     }
     const up = (e: PointerEvent) => {
       if (!gesture || e.pointerId !== pointer) return

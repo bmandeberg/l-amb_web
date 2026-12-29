@@ -4,6 +4,8 @@ import { useCallback } from 'react'
 import cn from 'classnames'
 import { secondaryColor, gray } from '@/app/globals'
 import Dropdown, { DropdownOption } from '@/components/Dropdown'
+import usePresetManager from '@/hooks/usePresetManager'
+import type { PresetStore } from '@/util/presets'
 import styles from './index.module.css'
 
 interface PresetsProps {
@@ -105,4 +107,9 @@ export default function Presets({
       <p className={styles.label}>Preset</p>
     </div>
   )
+}
+
+/** the preset control for a library of its own: its state stays in here, and not in the page that shows it */
+export function StoredPresets<P>({ store }: { store: PresetStore<P> }) {
+  return <Presets {...usePresetManager(store)} />
 }

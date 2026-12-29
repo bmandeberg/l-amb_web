@@ -1,3 +1,9 @@
+/* the two views' roots */
+.page,
+.hardware {
+  --transition-time: 0.25s; /* controls fading in and out with play/stop */
+}
+
 .page {
   position: relative;
   color: var(--secondary-color);
@@ -462,6 +468,12 @@
   left: 0;
   transform-origin: top left;
   pointer-events: none;
+}
+
+/* the hardware view's presets, beside play/stop (no volume knob before them) */
+.hardwarePresets {
+  left: 352px;
+  margin-top: -7px; /* level with the tree view's, which sit beside its taller volume knob */
 }
 
 /* the other view, as an icon beside the link icon */

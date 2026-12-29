@@ -42,9 +42,9 @@ import {
   updateLocalParam,
   getParamFromQueryString,
 } from '@/util/presets'
-import usePresetManager from '@/hooks/usePresetManager'
+import usePresetManager, { TREE_PRESETS } from '@/hooks/usePresetManager'
 import { PresetContext } from '@/hooks/PresetContext'
-import Presets from '@/components/Presets'
+import Presets, { StoredPresets } from '@/components/Presets'
 import useHardware from '@/hooks/useHardware'
 import styles from './page.module.css'
 
@@ -78,6 +78,7 @@ const BG_HEIGHT = 1328 / 2
 const VOICE_VOLUME = -15
 const REVERB_DECAY = 3
 
+const VIEW_KEY = 'view' // localStorage: the view last shown
 const LEAVE_MS = 450 // the hardware view's exit
 
 export default function LAMBApp() {
@@ -348,10 +349,15 @@ export default function LAMBApp() {
 
     // run once on startup
     handleResize()
-    if (getParamFromQueryString('view') === '3d') {
+    // the view the address asks for (by name, or by the sound it carries), or else the one last shown
+    const asked = getParamFromQueryString('view')
+    const sound = getParamFromQueryString('hw') ? '3d' : getParamFromQueryString('preset') ? 'tree' : null
+    const start = (asked === '3d' || asked === 'tree' ? asked : sound) ?? window.localStorage.getItem(VIEW_KEY)
+    if (start === '3d') {
       setView('3d')
       setShown3d(true)
     }
+    updateLocalParam(VIEW_KEY, start === '3d' ? '3d' : 'tree')
     setMounted(true)
 
     window.addEventListener('resize', handleResize)
@@ -443,7 +449,7 @@ export default function LAMBApp() {
     savePreset,
     saveAsNew,
     deletePreset,
-  } = usePresetManager()
+  } = usePresetManager(TREE_PRESETS)
   const presetContextValue = useMemo(() => ({ epoch: presetEpoch }), [presetEpoch])
 
   // the hardware view
@@ -465,6 +471,7 @@ export default function LAMBApp() {
     // the address says which view; a sound it carried (?preset=, ?hw=) has been taken in by now, and would
     // override what is carried between the views if it stayed
     window.history.replaceState(null, '', window.location.pathname + (to === '3d' ? '?view=3d' : ''))
+    updateLocalParam(VIEW_KEY, to)
     setView(to)
     // the hardware stays up while it animates out
     clearTimeout(leaving.current)
@@ -595,6 +602,9 @@ export default function LAMBApp() {
               <div className={styles.headerLeft}>
                 {logo}
                 {playStopButton}
+                <div className={cn(styles.globalControls, styles.hardwarePresets, { [styles.active]: playing })}>
+                  <StoredPresets store={hardware.presets} />
+                </div>
               </div>
               <div className={styles.headerRight}>
                 <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>
@@ -638,7 +648,6 @@ export default function LAMBApp() {
             '--gray': gray,
             '--screen-width': screenWidth + 'px',
             '--screen-height': screenHeight + 'px',
-            '--transition-time': '0.25s',
             transform: `scale(${screenSizeRatio})`,
           } as CSS
         }>

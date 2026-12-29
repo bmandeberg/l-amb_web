@@ -1,11 +1,11 @@
 'use client'
 
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { createHardwareEngine, HardwareEngine } from '@/synth/engine'
 import { Cable, CONTROLS, DEFAULT_CONTROLS, HardwarePatch, MOMENTARY } from '@/synth/panel'
-import { defaultPatch } from '@/synth/patches'
+import { HARDWARE_PRESETS, defaultPatch } from '@/synth/patches'
 import { carryToHardware, carryToTree } from '@/synth/translate'
-import { deepEqual, getLivePatch, getParamFromQueryString, setLivePatch } from '@/util/presets'
+import { deepEqual, getLivePatch, getParamFromQueryString, PresetStore, setLivePatch } from '@/util/presets'
 import { constrain } from '@/util/math'
 import type { ModelViewerHandle } from '@/components/ModelViewer'
 
@@ -67,11 +67,30 @@ export default function useHardware(
   const shown = useRef(active)
   shown.current = active
 
+  // told when the patch has changed (the preset library, to say whether it is still the saved one)
+  const listeners = useRef(new Set<() => void>())
+  const changed = useCallback(() => listeners.current.forEach((cb) => cb()), [])
   const saveSoon = useRef(0)
   const save = useCallback(() => {
     clearTimeout(saveSoon.current)
-    saveSoon.current = window.setTimeout(() => write(PATCH_KEY, patch.current), 150)
-  }, [])
+    saveSoon.current = window.setTimeout(() => {
+      write(PATCH_KEY, patch.current)
+      changed()
+    }, 150)
+  }, [changed])
+
+  /** makes `next` the patch: stored, shown and heard */
+  const apply = useCallback(
+    (next: HardwarePatch) => {
+      clearTimeout(saveSoon.current)
+      patch.current = next
+      write(PATCH_KEY, next)
+      viewer.current?.setPatch(next)
+      engine.current?.setPatch(next)
+      changed()
+    },
+    [changed]
+  )
 
   // entering and leaving the view
   useEffect(() => {
@@ -93,19 +112,17 @@ export default function useHardware(
     const hardware = linked ?? (stored ? carryToHardware(tree, sync?.tree ?? null, stored) : defaultPatch())
     // what was changed here on a visit that ended with the page being closed, not with a switch to the tree
     if (!linked && stored && sync) tree = carry(stored, sync.hardware)
-    patch.current = hardware
-    write(PATCH_KEY, hardware)
+    apply(hardware)
     write(SYNC_KEY, { tree, hardware })
-    viewer.current?.setPatch(hardware)
-    engine.current?.setPatch(hardware)
 
     return () => {
       clearTimeout(saveSoon.current)
+      const hardware = patch.current! // a preset may have replaced the one this visit began with
       const tree = carry(hardware, read<Sync>(SYNC_KEY)?.hardware ?? null)
       write(PATCH_KEY, hardware)
       write(SYNC_KEY, { tree, hardware })
     }
-  }, [active, rehydrateTree])
+  }, [active, rehydrateTree, apply])
 
   // the engine: made once audio may start, and kept
   useEffect(() => {
@@ -162,5 +179,22 @@ export default function useHardware(
     []
   )
 
-  return { attach, onControl, onCables, link }
+  /** the view's preset library, for usePresetManager */
+  const presets = useMemo<PresetStore<HardwarePatch>>(
+    () => ({
+      presetsKey: 'hardwarePresets',
+      activeKey: 'hardwareActivePreset',
+      defaults: HARDWARE_PRESETS,
+      linked: () => getParamFromQueryString('hw') !== null,
+      getPatch: () => patch.current,
+      setPatch: apply,
+      onChange: (cb) => {
+        listeners.current.add(cb)
+        return () => void listeners.current.delete(cb)
+      },
+    }),
+    [apply]
+  )
+
+  return { attach, onControl, onCables, link, presets }
 }

@@ -1,13 +1,15 @@
-// Sounds for the hardware view. They are not offered anywhere yet: the first is what the view opens on when the
-// visitor has no patch of their own.
+// The hardware view's factory sounds, seeded into a new visitor's preset library: the first is what the view
+// opens on when the visitor has no patch of their own.
 
+import type { Preset } from '@/util/presets'
 import { DEFAULT_CONTROLS, HardwarePatch } from './panel'
 
-export const PATCHES: { name: string; patch: HardwarePatch }[] = [
+export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
   {
     // the sequence plays all four voices (out 1 straight to voice B, out 2 through the multiple to the rest),
     // and envelope A, fired by LFO A, opens the filter
-    name: 'First light',
+    id: 'factory-rain-racer',
+    name: 'Rain Racer',
     patch: {
       controls: {
         ...DEFAULT_CONTROLS,
@@ -71,4 +73,4 @@ export const PATCHES: { name: string; patch: HardwarePatch }[] = [
   },
 ]
 
-export const defaultPatch = (): HardwarePatch => structuredClone(PATCHES[0].patch)
+export const defaultPatch = (): HardwarePatch => structuredClone(HARDWARE_PRESETS[0].patch)

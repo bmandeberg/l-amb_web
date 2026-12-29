@@ -124,14 +124,29 @@ export function decodePreset(encoded: string) {
 // intentionally NOT part of a patch — it lives at the top level as a global
 // output level (see initStateParam('volume')).
 
-export interface Preset {
+export interface Preset<P = Record<string, unknown>> {
   id: string
   name: string
-  patch: Record<string, unknown>
+  patch: P
 }
 
-const PRESETS_KEY = 'presets'
-const ACTIVE_PRESET_KEY = 'activePreset'
+/**
+ * Where a preset library lives and which sound it saves and loads: the tree view's (below) or the hardware
+ * view's (hooks/useHardware.ts).
+ */
+export interface PresetStore<P> {
+  presetsKey: string
+  activeKey: string
+  /** seeded into the library of a visitor who has never had one; the first is what they start on */
+  defaults: Preset<P>[]
+  /** the address carries a sound of its own, so a new visitor is not on the first default */
+  linked: () => boolean
+  /** the sound as it stands: not to be kept or changed (a preset saves a copy) */
+  getPatch: () => P | null
+  /** takes a patch that is the caller's to give away */
+  setPatch: (patch: P) => void
+  onChange: (cb: () => void) => () => void
+}
 
 export function getLivePatch(): Record<string, unknown> {
   if (!hasWindow() || !window.localStorage) return {}
@@ -149,9 +164,9 @@ export function setLivePatch(patch: Record<string, unknown>) {
   notifyPatchChange()
 }
 
-export function getStoredPresets(): Preset[] {
+export function getStoredPresets<P>(key: string): Preset<P>[] {
   if (!hasWindow() || !window.localStorage) return []
-  const raw = window.localStorage.getItem(PRESETS_KEY)
+  const raw = window.localStorage.getItem(key)
   if (!raw) return []
   try {
     const parsed = JSON.parse(raw)
@@ -161,40 +176,40 @@ export function getStoredPresets(): Preset[] {
   }
 }
 
-export function setStoredPresets(presets: Preset[]) {
+export function setStoredPresets<P>(key: string, presets: Preset<P>[]) {
   if (!hasWindow() || !window.localStorage) return
-  window.localStorage.setItem(PRESETS_KEY, JSON.stringify(presets))
+  window.localStorage.setItem(key, JSON.stringify(presets))
 }
 
 // Seed factory presets exactly once, only for a visitor who has never had a
 // presets library (the key is absent, not an empty array). Deleting all presets
 // leaves the key as "[]", so it won't re-seed. Returns the list to start from.
-export function seedDefaultPresetsIfUnset(defaults: Preset[]): Preset[] {
+export function seedDefaultPresetsIfUnset<P>({ presetsKey, activeKey, defaults, linked }: PresetStore<P>): Preset<P>[] {
   if (!hasWindow() || !window.localStorage) return []
-  const raw = window.localStorage.getItem(PRESETS_KEY)
+  const raw = window.localStorage.getItem(presetsKey)
   if (raw === null && defaults.length) {
-    setStoredPresets(defaults)
+    setStoredPresets(presetsKey, defaults)
     // a brand-new visitor not following a ?preset= share link starts on the
     // first/default preset, so it shows up named and selected instead of the
     // unsaved "New Preset" placeholder (its patch matches the control defaults,
     // so the live sound already equals it — no "dirty" state)
-    if (getActivePresetId() === null && getParamFromQueryString('preset') === null) {
-      setActivePresetId(defaults[0].id)
+    if (getActivePresetId(activeKey) === null && !linked()) {
+      setActivePresetId(activeKey, defaults[0].id)
     }
     return defaults
   }
-  return getStoredPresets()
+  return getStoredPresets(presetsKey)
 }
 
-export function getActivePresetId(): string | null {
+export function getActivePresetId(key: string): string | null {
   if (!hasWindow() || !window.localStorage) return null
-  return window.localStorage.getItem(ACTIVE_PRESET_KEY)
+  return window.localStorage.getItem(key)
 }
 
-export function setActivePresetId(id: string | null) {
+export function setActivePresetId(key: string, id: string | null) {
   if (!hasWindow() || !window.localStorage) return
-  if (id === null) window.localStorage.removeItem(ACTIVE_PRESET_KEY)
-  else window.localStorage.setItem(ACTIVE_PRESET_KEY, id)
+  if (id === null) window.localStorage.removeItem(key)
+  else window.localStorage.setItem(key, id)
 }
 
 // Deep equality for plain JSON values (used for dirty tracking).

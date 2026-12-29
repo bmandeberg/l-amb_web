@@ -3,6 +3,7 @@
 import { useState, useCallback, useEffect, useMemo } from 'react'
 import {
   Preset,
+  PresetStore,
   getLivePatch,
   setLivePatch,
   getStoredPresets,
@@ -10,10 +11,22 @@ import {
   seedDefaultPresetsIfUnset,
   getActivePresetId,
   setActivePresetId,
+  getParamFromQueryString,
   deepEqual,
   onPatchChange,
 } from '@/util/presets'
 import { defaultPresets } from '@/util/defaultPresets'
+
+/** the tree view's library */
+export const TREE_PRESETS: PresetStore<Record<string, unknown>> = {
+  presetsKey: 'presets',
+  activeKey: 'activePreset',
+  defaults: defaultPresets,
+  linked: () => getParamFromQueryString('preset') !== null,
+  getPatch: getLivePatch,
+  setPatch: setLivePatch,
+  onChange: onPatchChange,
+}
 
 const NEW_PRESET_NAME = 'New Preset'
 
@@ -22,9 +35,11 @@ function newId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-export default function usePresetManager() {
-  const [presets, setPresets] = useState<Preset[]>(() => seedDefaultPresetsIfUnset(defaultPresets))
-  const [activeId, setActiveId] = useState<string | null>(() => getActivePresetId())
+/** `store` must stay the same object from render to render */
+export default function usePresetManager<P>(store: PresetStore<P>) {
+  const { presetsKey, activeKey } = store
+  const [presets, setPresets] = useState<Preset<P>[]>(() => seedDefaultPresetsIfUnset(store))
+  const [activeId, setActiveId] = useState<string | null>(() => getActivePresetId(activeKey))
   const [name, setName] = useState<string>('')
   const [epoch, setEpoch] = useState(0)
   // bumps whenever the live patch changes, so `dirty` recomputes
@@ -32,15 +47,15 @@ export default function usePresetManager() {
 
   // persist the presets list
   useEffect(() => {
-    setStoredPresets(presets)
-  }, [presets])
+    setStoredPresets(presetsKey, presets)
+  }, [presets, presetsKey])
 
   // recompute dirty when the live patch changes. Defer to a microtask: initState
   // writes default values during component render (in useState initializers), and
   // bumping state synchronously there would update this component mid-render.
   useEffect(() => {
     let scheduled = false
-    return onPatchChange(() => {
+    return store.onChange(() => {
       if (scheduled) return
       scheduled = true
       queueMicrotask(() => {
@@ -48,7 +63,7 @@ export default function usePresetManager() {
         setPatchVersion((v) => v + 1)
       })
     })
-  }, [])
+  }, [store])
 
   const activePreset = useMemo(() => presets.find((p) => p.id === activeId) ?? null, [presets, activeId])
 
@@ -61,10 +76,10 @@ export default function usePresetManager() {
     void patchVersion // dependency: recompute when the live patch changes
     if (!activePreset) return true // unsaved placeholder
     // a renamed (but otherwise unchanged) preset is still unsaved
-    return name.trim() !== activePreset.name || !deepEqual(getLivePatch(), activePreset.patch)
-  }, [activePreset, patchVersion, name])
+    return name.trim() !== activePreset.name || !deepEqual(store.getPatch(), activePreset.patch)
+  }, [activePreset, patchVersion, name, store])
 
-  const dedupName = useCallback((rawName: string, id: string | null, list: Preset[]): string => {
+  const dedupName = useCallback((rawName: string, id: string | null, list: { id: string; name: string }[]): string => {
     const base0 = rawName.trim() || NEW_PRESET_NAME
     const clash = list.find((p) => p.name === base0 && p.id !== id)
     if (!clash) return base0
@@ -79,18 +94,23 @@ export default function usePresetManager() {
     return `${base} (${max + 1})`
   }, [])
 
-  const loadPreset = useCallback((id: string) => {
-    const preset = getStoredPresets().find((p) => p.id === id)
-    if (!preset) return
-    setLivePatch({ ...preset.patch })
-    setActiveId(id)
-    setActivePresetId(id)
-    setEpoch((e) => e + 1)
-  }, [])
+  const loadPreset = useCallback(
+    (id: string) => {
+      const preset = getStoredPresets<P>(presetsKey).find((p) => p.id === id)
+      if (!preset) return
+      store.setPatch(preset.patch)
+      setActiveId(id)
+      setActivePresetId(activeKey, id)
+      setEpoch((e) => e + 1)
+    },
+    [store, presetsKey, activeKey]
+  )
 
   // Save: overwrite the active preset, or create one if on a placeholder.
   const savePreset = useCallback(() => {
-    const patch = getLivePatch()
+    const live = store.getPatch()
+    if (!live) return
+    const patch = structuredClone(live)
     setPresets((list) => {
       const i = list.findIndex((p) => p.id === activeId)
       if (i !== -1) {
@@ -100,27 +120,29 @@ export default function usePresetManager() {
       }
       const id = newId()
       setActiveId(id)
-      setActivePresetId(id)
+      setActivePresetId(activeKey, id)
       return [...list, { id, name: dedupName(name, id, list), patch }]
     })
-  }, [activeId, name, dedupName])
+  }, [activeId, name, dedupName, store, activeKey])
 
   // Save as new: always create a fresh preset from the current sound.
   const saveAsNew = useCallback(() => {
-    const patch = getLivePatch()
+    const live = store.getPatch()
+    if (!live) return
+    const patch = structuredClone(live)
     const id = newId()
     setPresets((list) => [...list, { id, name: dedupName(name, id, list), patch }])
     setActiveId(id)
-    setActivePresetId(id)
-  }, [name, dedupName])
+    setActivePresetId(activeKey, id)
+  }, [name, dedupName, store, activeKey])
 
   // Delete the active preset; the current sound stays loaded as a placeholder.
   const deletePreset = useCallback(() => {
     if (!activeId) return
     setPresets((list) => list.filter((p) => p.id !== activeId))
     setActiveId(null)
-    setActivePresetId(null)
-  }, [activeId])
+    setActivePresetId(activeKey, null)
+  }, [activeId, activeKey])
 
   // the live patch was rewritten from outside (the hardware view): every control reads it again
   const rehydrate = useCallback(() => setEpoch((e) => e + 1), [])

@@ -162,6 +162,21 @@ export const OUTPUT_JACKS = new Set([
   'dlfo_a_out', 'dlfo_b_out', 'dlfo_c_out', 'env_a', 'env_b', 'env_c', 'env_d',
   'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2',
 ]) // prettier-ignore
+/** where each jack sits on the panel, in mm, for measuring cables: as public/model/l-amb.glb has them */
+export const JACK_AT: Record<string, [x: number, z: number]> = {
+  dlfo_a_out: [26.2, 15.2], dlfo_a_freq: [65.3, 15.2], dlfo_b_out: [104.4, 15.2], dlfo_b_freq: [143.5, 15.2],
+  dlfo_c_out: [182.5, 15.2], dlfo_c_freq: [221.6, 15.2], line_in: [14.4, 28.8],
+  dlfo_a_duty: [45.8, 49], env_a: [84.8, 49], dlfo_b_duty: [123.9, 49], env_b: [163, 49], dlfo_c_duty: [202.1, 49],
+  env_c: [241.1, 49], lfo_a_sync: [45.8, 71.6], clock_in: [241.1, 71.6],
+  in_1: [65.3, 82.9], vco_a_freq: [104.4, 82.9], vco_b_freq: [143.5, 82.9], vco_c_freq: [182.5, 82.9],
+  vco_d_freq: [221.6, 82.9], lfo_a_saw: [14.4, 87.3], lfo_a_tri: [26.2, 94.2], lfo_a_sq: [14.4, 100.2],
+  env_d: [221.6, 105.4], lfo_b_tri: [26.2, 107.1], lfo_b_sq: [14.4, 113.2],
+  vco_a_shape: [84.8, 116.7], vco_b_shape: [123.9, 116.7], vco_c_shape: [163, 116.7], vco_d_shape: [202.1, 116.7],
+  mult_1: [241.1, 116.7], dist_cv: [26.2, 150.5], lpf_cv: [65.3, 150.5], in_2: [104.4, 150.5], in_3: [143.5, 150.5],
+  in_4: [182.5, 150.5], dly_cv: [221.6, 150.5],
+  mult_2: [26.2, 173.1], seq_gate_in: [65.3, 173.1], seq_out_1: [104.4, 173.1], seq_out_2: [143.5, 173.1],
+  mult_3: [182.5, 173.1], mult_4: [221.6, 173.1],
+} // prettier-ignore
 /** the four MULT jacks are one passive multiple */
 export const isMult = (jack: string) => jack.startsWith('mult_')
 

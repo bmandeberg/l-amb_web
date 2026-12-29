@@ -20,7 +20,7 @@
 import { divMultFreq, numClockOptions } from '@/util/clock'
 import { constrain } from '@/util/math'
 import { deepEqual } from '@/util/presets'
-import { Cable, Controls, HardwarePatch, inputsOf } from './panel'
+import { Cable, Controls, HardwarePatch, inputsOf, JACK_AT } from './panel'
 
 type Tree = Record<string, unknown>
 type Flat = Record<string, unknown>
@@ -120,6 +120,22 @@ function sequencerRate(tree: Tree): number | null {
   return ratio === UNITY ? null : divMultFreq(num(tree, 'lfo1.freq', 0.39), ratio)
 }
 
+type Leads = { length: number; cables: Cable[] }
+const span = (a: string, b: string) => Math.hypot(JACK_AT[a][0] - JACK_AT[b][0], JACK_AT[a][1] - JACK_AT[b][1])
+/** `rest` and one more cable */
+const lead = (from: string, to: string, rest: Leads): Leads => ({
+  length: rest.length + span(from, to),
+  cables: [[from, to], ...rest.cables],
+})
+const least = (options: Leads[]) => options.reduce((best, o) => (o.length < best.length ? o : best))
+const without = (jacks: string[], jack: string) => jacks.filter((j) => j !== jack)
+/** a cable into each of `inputs` (as many of the first as there are `outs`), each from its own out: the least cable */
+function shortest(outs: string[], inputs: string[]): Leads {
+  if (!inputs.length || !outs.length) return { length: 0, cables: [] }
+  const [input, ...others] = inputs
+  return least(outs.map((out) => lead(out, input, shortest(without(outs, out), others))))
+}
+
 /** the cables that stand for the tree's mod matrix */
 function modCables(tree: Tree): { cables: Cable[]; amounts: Controls } {
   const cables: Cable[] = []
@@ -141,13 +157,19 @@ function modCables(tree: Tree): { cables: Cable[]; amounts: Controls } {
   const short = wanted.map((list, s) => list.length - jacks[s].length)
   const needy = short.indexOf(Math.max(...short))
   wanted.forEach((list, s) => {
-    const outs = [...jacks[s]]
-    if (s === needy && short[s] > 0) {
-      cables.push([outs.pop()!, MULT[0]])
-      outs.push(...MULT.slice(1))
-    }
+    const outs = jacks[s]
     list.sort((a, b) => b.weight - a.weight)
-    list.slice(0, outs.length).forEach(({ jack }, i) => cables.push([outs[i], jack]))
+    // which output goes where, and which jacks of the multiple are used, is free: the shortest leads win
+    const inputs = list.map(({ jack }) => jack)
+    const leads =
+      s === needy && short[s] > 0
+        ? least(
+            outs.flatMap((feed) =>
+              MULT.map((into) => lead(feed, into, shortest([...without(outs, feed), ...without(MULT, into)], inputs)))
+            )
+          )
+        : shortest(outs, inputs)
+    cables.push(...leads.cables)
   })
   return { cables, amounts }
 }

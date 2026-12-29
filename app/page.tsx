@@ -610,6 +610,22 @@ export default function LAMBApp() {
                 <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>
                   link copied to clipboard!
                 </div>
+                <button className={styles.viewToggle} title="Face the panel" onClick={hardware.faceOn}>
+                  <svg
+                    width={24}
+                    height={21}
+                    viewBox="0 0 24 21"
+                    fill="none"
+                    stroke="var(--secondary-color)"
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true">
+                    {/* the panel, framed: four corners around it */}
+                    <path d="M1.5 6V1.5H6M18 1.5h4.5V6M22.5 15v4.5H18M6 19.5H1.5V15" />
+                    <rect x="6.5" y="6.5" width="11" height="8" rx="1" />
+                  </svg>
+                </button>
                 <button
                   className={cn(styles.viewToggle, { [styles.dim]: ghostCables })}
                   title={ghostCables ? 'Show the cables solid' : 'Make the cables see-through'}

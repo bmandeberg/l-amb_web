@@ -196,5 +196,7 @@ export default function useHardware(
     [apply]
   )
 
-  return { attach, onControl, onCables, link, presets }
+  const faceOn = useCallback(() => viewer.current?.faceOn(), [])
+
+  return { attach, onControl, onCables, faceOn, link, presets }
 }

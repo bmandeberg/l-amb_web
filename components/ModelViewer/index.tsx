@@ -61,6 +61,11 @@ const MIN_DISTANCE = 0.3
 const MAX_DISTANCE = 2.4
 
 // The entrance: the synth rises into place while the view swings round to the opening angle and closes in.
+// The face-on view: looking straight down the panel's normal. The panel leans towards the front by the wedge's angle.
+const FACE_POLAR = Math.atan((86.5 - 52.2) / 222.1)
+const FACE_SIZE = [0.2674, 0.2221] // m: the panel's width and depth
+const FACE_FILL = [0.88, 0.72] // of the window's width and height, at most: the header keeps the top
+const FACE_MS = 900
 const INTRO_MS = 2200
 const INTRO_DONE = 0.85 // of the run: by then less than a thousandth of the move is left, so it ends there
 const INTRO_TURN = THREE.MathUtils.degToRad(-100) // extra azimuth at the start
@@ -912,6 +917,8 @@ export type ModelViewerHandle = {
   setPatch(patch: HardwarePatch): void
   /** lights the LEDs: levels 0..1 in the order of LEDS, with the sequencer's step in place of the eight step LEDs */
   setLeds(levels: ArrayLike<number> | null): void
+  /** turns and zooms the view to show the panel straight on, filling the window */
+  faceOn(): void
 }
 type ModelViewerProps = {
   handle?: Ref<ModelViewerHandle>
@@ -929,8 +936,9 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
   const handlers = useRef({ onControl, onCables })
   handlers.current = { onControl, onCables }
   // filled in by the effect below once the model is in; until then a patch waits in `pending`
-  const live = useRef<(ModelViewerHandle & { setGhost(on: boolean): void }) | null>(null)
+  const live = useRef<(Omit<ModelViewerHandle, 'faceOn'> & { setGhost(on: boolean): void }) | null>(null)
   const pending = useRef<HardwarePatch | null>(null)
+  const faceOn = useRef<() => void>(undefined)
   // once the model is in (status), and whenever the choice changes
   useEffect(() => {
     live.current?.setGhost(ghostCables)
@@ -941,6 +949,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     () => ({
       setPatch: (patch) => (live.current ? live.current.setPatch(patch) : (pending.current = patch)),
       setLeds: (levels) => live.current?.setLeds(levels),
+      faceOn: () => faceOn.current?.(),
     }),
     []
   )
@@ -1068,20 +1077,55 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
           .add(controls.target)
       else camera.position.y += rise
     }
+    // The move to the face-on view, while it runs: from where the camera was, around the orbit centre.
+    let facing: { start: number; from: THREE.Spherical } | null = null
     const takeView = () => {
       if (intro) intro.camera = false
+      facing = null
+    }
+    const facePose = (from: THREE.Spherical, t: number) => {
+      const reach = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+      const distance = THREE.MathUtils.clamp(
+        Math.max(FACE_SIZE[0] / (reach * camera.aspect * FACE_FILL[0]), FACE_SIZE[1] / (reach * FACE_FILL[1])),
+        controls.minDistance,
+        controls.maxDistance
+      )
+      const eased = t * t * (3 - 2 * t)
+      camera.position
+        .setFromSphericalCoords(
+          THREE.MathUtils.lerp(from.radius, distance, eased),
+          THREE.MathUtils.lerp(from.phi, FACE_POLAR, eased),
+          from.theta * (1 - eased)
+        )
+        .add(controls.target)
+    }
+    faceOn.current = () => {
+      takeView()
+      const from = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target))
+      const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      facing = { start: still ? -Infinity : performance.now(), from }
+      invalidate()
     }
     const frame = () => {
       raf = 0
+      const now = performance.now()
+      let again = false
       if (intro) {
-        const t = (performance.now() - intro.start) / INTRO_MS
+        const t = (now - intro.start) / INTRO_MS
         introPose(t < INTRO_DONE ? t : 1, intro.camera)
         dirty = true
-        if (t < INTRO_DONE) raf = requestAnimationFrame(frame)
+        if (t < INTRO_DONE) again = true
         else intro = null
       }
+      if (facing) {
+        const t = Math.min((now - facing.start) / FACE_MS, 1)
+        facePose(facing.from, t)
+        dirty = true
+        if (t < 1) again = true
+        else facing = null
+      }
+      if (again) raf = requestAnimationFrame(frame)
       // patch leads swing on after their plugs: they keep the frames coming until they have settled
-      const now = performance.now()
       if (patchbay?.settle(Math.min((now - lastFrame) / 1000, 1 / 30))) redraw()
       lastFrame = now
       controls.update()

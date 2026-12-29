@@ -41,6 +41,7 @@ const FULL = {
   movingPixelRatio: 1.25, // at most while the view is moving; the full one comes back when it rests
   frosting: 0.5, // the frosted parts' copy of the scene, as a share of full size
   ledInterval: 0, // ms between LED redraws, at least
+  sceneHalo: false, // the halo round the synth drawn in the scene (createHalo), not by the page's CSS filter
 }
 const LITE: typeof FULL = {
   keyGrid: 2,
@@ -49,6 +50,7 @@ const LITE: typeof FULL = {
   movingPixelRatio: 1,
   frosting: 0.35,
   ledInterval: 1000 / 30,
+  sceneHalo: true, // the filter costs a blur of the whole screen at every frame, and phones may drop it
 }
 
 // the opening view = the render's hero shot (28 degrees left of front, 45 degrees up)
@@ -747,6 +749,128 @@ function disposeMeshes(root: THREE.Object3D) {
 }
 
 /** the render's studio (soft boxes over a grey sweep) as an environment map */
+// ---------------------------------------------------------------- halo
+// What the page's CSS filter does (index.module.css), done in the scene: a bright halo hugging the synth's outline
+// and a wide blue shade beyond it. The outline is drawn small and blurred, only when it has changed, and each
+// frame lays the result behind the synth.
+const HALO_TEXEL = 4 // screen px to one texel of the outline
+const HALO_SIGMA = [5, 26] // screen px: the blurs of the halo and of the shade (a little tighter than the filter's)
+// layers: what the outline pass leaves out is on a layer of its own
+const HALO_LAYER = 1 // the halo itself, and the LEDs' light on the panel
+const FROSTED_LAYER = 2 // drawing a frosted part makes three.js draw the whole scene once more for it to refract
+
+const SCREEN_VERTEX =
+  'varying vec2 vUv; void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 1.0, 1.0); }'
+const BLUR_FRAGMENT = `
+  uniform sampler2D map;
+  uniform vec2 stride;
+  uniform float sigma;
+  varying vec2 vUv;
+  void main() {
+    float sum = 0.0, weight = 0.0;
+    for (int i = -22; i <= 22; i++) {
+      float w = exp(-float(i * i) / (2.0 * sigma * sigma));
+      sum += w * texture2D(map, vUv + stride * float(i)).r;
+      weight += w;
+    }
+    gl_FragColor = vec4(sum / weight);
+  }`
+const HALO_FRAGMENT = `
+  uniform sampler2D halo;
+  uniform sampler2D shade;
+  varying vec2 vUv;
+  void main() {
+    float h = 0.9 * texture2D(halo, vUv).r;
+    float s = 0.55 * texture2D(shade, vUv).r;
+    vec4 lit = vec4(vec3(h) + vec3(0.07, 0.29, 0.455) * s * (1.0 - h), h + s * (1.0 - h));
+    // a grain finer than the screen's 256 levels, or the wide, shallow fade of the shade shows as bands
+    float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    gl_FragColor = max(lit + grain / 255.0 * min(1.0, lit.a * 40.0), 0.0);
+  }`
+
+function createHalo(
+  renderer: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  camera: THREE.Camera,
+  shadowLights: THREE.DirectionalLight[]
+) {
+  // the outline with smoothed edges, or it would crawl in steps of a texel as the synth turns; the blurs in more
+  // than 8 bits, or their fades would be stepped
+  const outline = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, samples: 4 })
+  const soft = () => new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, type: THREE.HalfFloatType })
+  const pass = soft()
+  const halo = soft()
+  const shade = soft()
+  const flat = new THREE.MeshBasicMaterial({ depthTest: false, side: THREE.DoubleSide })
+  const screen = new THREE.BufferGeometry()
+  screen.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
+
+  const blur = new THREE.ShaderMaterial({
+    uniforms: { map: { value: null }, stride: { value: new THREE.Vector2() }, sigma: { value: 1 } },
+    vertexShader: SCREEN_VERTEX,
+    fragmentShader: BLUR_FRAGMENT,
+    depthTest: false,
+  })
+  const blurScene = new THREE.Scene()
+  blurScene.add(new THREE.Mesh(screen, blur))
+  const run = (from: THREE.WebGLRenderTarget, to: THREE.WebGLRenderTarget, x: number, y: number, sigma: number) => {
+    blur.uniforms.map.value = from.texture
+    blur.uniforms.stride.value.set(x / from.width, y / from.height)
+    blur.uniforms.sigma.value = sigma / HALO_TEXEL
+    renderer.setRenderTarget(to)
+    renderer.render(blurScene, camera)
+  }
+
+  // behind everything: drawn first, straight onto the clear canvas
+  const mesh = new THREE.Mesh(
+    screen,
+    new THREE.ShaderMaterial({
+      uniforms: { halo: { value: halo.texture }, shade: { value: shade.texture } },
+      vertexShader: SCREEN_VERTEX,
+      fragmentShader: HALO_FRAGMENT,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    })
+  )
+  mesh.renderOrder = -1000
+  mesh.frustumCulled = false
+  mesh.layers.set(HALO_LAYER)
+  scene.add(mesh)
+
+  return {
+    resize(width: number, height: number) {
+      const w = Math.max(1, Math.round(width / HALO_TEXEL))
+      const h = Math.max(1, Math.round(height / HALO_TEXEL))
+      for (const t of [outline, pass, halo, shade]) t.setSize(w, h)
+    },
+    /** draws the outline again, as the scene now stands */
+    update() {
+      // the shadow maps are not this pass's to draw: it leaves parts out
+      const due = shadowLights.map((l) => l.shadow.needsUpdate)
+      for (const l of shadowLights) l.shadow.needsUpdate = false
+      const layers = camera.layers.mask
+      camera.layers.set(0)
+      scene.overrideMaterial = flat
+      renderer.setRenderTarget(outline)
+      renderer.render(scene, camera)
+      scene.overrideMaterial = null
+      camera.layers.mask = layers
+      shadowLights.forEach((l, i) => (l.shadow.needsUpdate = due[i]))
+      run(outline, pass, 1, 0, HALO_SIGMA[0])
+      run(pass, halo, 0, 1, HALO_SIGMA[0])
+      run(outline, pass, 1, 0, HALO_SIGMA[1])
+      run(pass, shade, 0, 1, HALO_SIGMA[1])
+      renderer.setRenderTarget(null)
+    },
+    dispose() {
+      for (const t of [outline, pass, halo, shade]) t.dispose()
+      flat.dispose()
+      blur.dispose()
+    },
+  }
+}
+
 function studioEnvironment(renderer: THREE.WebGLRenderer) {
   const env = new THREE.Scene()
   env.background = new THREE.Color().setRGB(0.24, 0.24, 0.245)
@@ -852,6 +976,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     scene.environmentIntensity = ENV_INTENSITY
 
     const camera = new THREE.PerspectiveCamera(20, 1, 0.05, 20)
+    camera.layers.enableAll()
     const controls = new OrbitControls(camera, canvas)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
@@ -891,6 +1016,8 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     fill.position.set(0.95, 0.45, 0.9)
     lightRig.add(fill)
     const updateShadows = () => keys.forEach((k) => (k.shadow.needsUpdate = true))
+    const halo = quality.sceneHalo ? createHalo(renderer, scene, camera, keys) : null
+    if (halo) el.style.filter = 'none'
 
     // no floor: the synth floats in front of the photo, and a shadow cast on thin air would look wrong
 
@@ -907,6 +1034,12 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     let patchbay: ReturnType<typeof createPatchbay> = null
     let lastFrame = 0
     let ledsDrawn = 0
+    let outlineChanged = true // the synth's outline on screen: the halo is to be drawn again
+    const draw = () => {
+      if (halo && outlineChanged) halo.update()
+      outlineChanged = false
+      renderer.render(scene, camera)
+    }
     /** true if it changed anything */
     const setRatio = (ratio: number) => {
       if (renderer.getPixelRatio() === ratio) return false
@@ -955,11 +1088,16 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
       if (!dirty) return
       dirty = false
       if (moving) setRatio(movingRatio)
-      renderer.render(scene, camera)
+      draw()
+    }
+    /** the view moved: the full-resolution frame waits until it has rested (frames for the LEDs do not put it off) */
+    const viewMoved = () => {
+      moving = true
+      outlineChanged = true
       clearTimeout(rest)
       rest = window.setTimeout(() => {
         moving = false
-        if (setRatio(fullRatio)) renderer.render(scene, camera) // at once: resizing the canvas clears it
+        if (setRatio(fullRatio)) draw() // at once: resizing the canvas clears it
       }, REST_DELAY)
     }
     const invalidate = () => {
@@ -969,6 +1107,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     /** something on the panel moved */
     const redraw = () => {
       updateShadows()
+      outlineChanged = true
       invalidate()
     }
     // the studio stays put relative to the viewer, as in the renders: orbiting turns the synth under fixed lights,
@@ -984,7 +1123,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
       updateShadows()
     }
     controls.addEventListener('change', () => {
-      moving = true
+      viewMoved()
       turnStudio()
       invalidate()
     })
@@ -994,6 +1133,8 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
       const h = el.clientHeight
       if (!w || !h) return
       renderer.setSize(w, h)
+      halo?.resize(w, h)
+      outlineChanged = true
       camera.aspect = w / h
       controls.minDistance = MIN_DISTANCE * fit()
       controls.maxDistance = MAX_DISTANCE * fit()
@@ -1125,6 +1266,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
           spill.rotation.x = -Math.PI / 2
           spill.position.set(mesh.position.x, 0.2, mesh.position.z)
           spill.visible = false
+          spill.layers.set(HALO_LAYER)
           spill.userData.led = true
           spills[led] = spill
           mesh.parent?.add(spill) // not visited by this traverse, which took its count of children already
@@ -1187,6 +1329,10 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
         const box = new THREE.Box3().setFromObject(model)
         const c = box.getCenter(new THREE.Vector3())
         model.position.set(-c.x, -box.min.y, -c.z)
+        model.traverse((o) => {
+          const frosted = ((o as THREE.Mesh).material as THREE.MeshPhysicalMaterial | undefined)?.transmission
+          if (frosted) o.layers.set(FROSTED_LAYER)
+        })
         scene.add(model)
 
         // Nothing is shown until it can be shown whole: every texture downloaded and on the GPU, every shader
@@ -1206,7 +1352,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
             turnStudio()
             updateShadows()
             moving = false
-            renderer.render(scene, camera)
+            draw()
             if (!still) {
               intro = { start: performance.now(), camera: true }
               invalidate()
@@ -1221,6 +1367,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
 
     // ------------------------------------------------------------ turning knobs, pressing switches, patching
     const ray = new THREE.Raycaster()
+    ray.layers.enableAll()
     const ptr = new THREE.Vector2()
     const aim = (e: PointerEvent) => {
       const r = canvas.getBoundingClientRect()
@@ -1345,6 +1492,7 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
       controls.dispose()
       draco.dispose()
       patchbay?.dispose()
+      halo?.dispose()
       disposeMeshes(scene)
       envMap.dispose()
       renderer.dispose()

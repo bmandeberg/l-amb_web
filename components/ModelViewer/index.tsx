@@ -7,6 +7,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { CONTROLS, LEDS, STEP_LEDS, indexAt, nameAt, type Cable as Patched, type HardwarePatch } from '@/synth/panel'
+import isTouchDevice from '@/util/touchDevice'
 import styles from './index.module.css'
 
 // Everything in public/model/ is written by one command from the product-render scene:
@@ -25,14 +26,30 @@ const METAL_ENV_INTENSITY = 1.0
 
 // the key soft box as a grid of shadow-casting lights: more lights and a wider spread give a softer penumbra
 const KEY_INTENSITY = 2.3
-const KEY_GRID = 3
 const KEY_SPREAD = 0.2 // m, half-width of the grid
 const KEY_POS = [-0.75, 0.95, 0.55] as const
 const KEY_TINT = [1.0, 0.97, 0.94] as const
 
-// While the view is moving, frames are drawn at this pixel ratio at most; the full one comes back when it rests.
-const MOVING_PIXEL_RATIO = 1.25
 const REST_DELAY = 180 // ms without a change before the full-resolution frame
+
+// What the picture costs. Touch devices get a lighter version of it: fewer and smaller shadow maps (a slightly
+// harder shadow edge), fewer pixels, and the LEDs redrawn less often.
+const FULL = {
+  keyGrid: 3, // key lights along each side of the soft box
+  shadowMap: 1536, // px, each key light's
+  pixelRatio: 2, // at most
+  movingPixelRatio: 1.25, // at most while the view is moving; the full one comes back when it rests
+  frosting: 0.5, // the frosted parts' copy of the scene, as a share of full size
+  ledInterval: 0, // ms between LED redraws, at least
+}
+const LITE: typeof FULL = {
+  keyGrid: 2,
+  shadowMap: 1024,
+  pixelRatio: 1.5,
+  movingPixelRatio: 1,
+  frosting: 0.35,
+  ledInterval: 1000 / 30,
+}
 
 // the opening view = the render's hero shot (28 degrees left of front, 45 degrees up)
 const OPENING_DISTANCE = 1.08
@@ -815,12 +832,13 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     const loading = new GLTFLoader().setDRACOLoader(draco).loadAsync('/model/l-amb.glb')
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' })
-    const fullRatio = Math.min(window.devicePixelRatio, 2)
-    const movingRatio = Math.min(fullRatio, MOVING_PIXEL_RATIO)
+    const quality = isTouchDevice() ? LITE : FULL
+    const fullRatio = Math.min(window.devicePixelRatio, quality.pixelRatio)
+    const movingRatio = Math.min(fullRatio, quality.movingPixelRatio)
     renderer.setPixelRatio(fullRatio)
-    // The frosted trims and LEDs blur what is behind them anyway: a half-size copy of the scene is enough for them.
+    // The frosted trims and LEDs blur what is behind them anyway: a reduced copy of the scene is enough for them.
     // That copy keeps the same size in pixels at either pixel ratio, or the frosting would change when a run starts.
-    renderer.transmissionResolutionScale = 0.5
+    renderer.transmissionResolutionScale = quality.frosting
     renderer.toneMapping = THREE.NeutralToneMapping
     renderer.toneMappingExposure = 0.9
     renderer.shadowMap.enabled = true
@@ -848,14 +866,15 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     const lightRig = new THREE.Group()
     scene.add(lightRig)
     const keyOffsets: number[][] = []
-    for (let a = 0; a < KEY_GRID; a++)
-      for (let b = 0; b < KEY_GRID; b++)
-        keyOffsets.push([(a / (KEY_GRID - 1) - 0.5) * 2 * KEY_SPREAD, (b / (KEY_GRID - 1) - 0.5) * 2 * KEY_SPREAD])
+    const grid = quality.keyGrid
+    for (let a = 0; a < grid; a++)
+      for (let b = 0; b < grid; b++)
+        keyOffsets.push([(a / (grid - 1) - 0.5) * 2 * KEY_SPREAD, (b / (grid - 1) - 0.5) * 2 * KEY_SPREAD])
     const keys = keyOffsets.map(([jx, jz]) => {
       const key = new THREE.DirectionalLight(new THREE.Color().setRGB(...KEY_TINT), KEY_INTENSITY / keyOffsets.length)
       key.position.set(KEY_POS[0] + jx, KEY_POS[1], KEY_POS[2] + jz)
       key.castShadow = true
-      key.shadow.mapSize.set(1536, 1536)
+      key.shadow.mapSize.set(quality.shadowMap, quality.shadowMap)
       const sc = key.shadow.camera
       sc.left = sc.bottom = -0.28
       sc.right = sc.top = 0.28
@@ -887,10 +906,11 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
     let moving = false // the view, as opposed to a knob
     let patchbay: ReturnType<typeof createPatchbay> = null
     let lastFrame = 0
+    let ledsDrawn = 0
     /** true if it changed anything */
     const setRatio = (ratio: number) => {
       if (renderer.getPixelRatio() === ratio) return false
-      renderer.transmissionResolutionScale = (0.5 * fullRatio) / ratio
+      renderer.transmissionResolutionScale = (quality.frosting * fullRatio) / ratio
       renderer.setPixelRatio(ratio)
       return true
     }
@@ -1136,6 +1156,12 @@ export default function ModelViewer({ handle, onControl, onCables, ghostCables =
             if (patchbay?.setGhost(on)) invalidate()
           },
           setLeds(levels) {
+            // going dark (null) is never skipped
+            if (quality.ledInterval && levels) {
+              const now = performance.now()
+              if (now - ledsDrawn < quality.ledInterval) return
+              ledsDrawn = now
+            }
             let changed = false
             leds.forEach((parts, i) => {
               const level = !levels ? 0 : i < STEP_LEDS ? levels[i] : +(levels[STEP_LEDS] === i - STEP_LEDS)

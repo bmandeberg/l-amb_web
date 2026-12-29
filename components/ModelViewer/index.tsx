@@ -185,7 +185,15 @@ type Cable = {
   curve: THREE.CubicBezierCurve3
   bend: [THREE.Vector3, THREE.Vector3]
   swing: [THREE.Vector3, THREE.Vector3]
+  /** which of CABLE_MIX it is */
+  color: number
 }
+// the cables' colours run from the model's own cable pink to this purple: each is this far along the way (hue,
+// saturation and lightness each go straight across, so the ones between stay as strong as the two ends). The
+// order sets neighbours apart. A new cable takes the one fewest cables have, so that no two match until there
+// are more cables than colours.
+const CABLE_PURPLE = '#7434d8'
+const CABLE_MIX = [0, 4 / 7, 2 / 7, 6 / 7, 1 / 7, 5 / 7, 3 / 7, 1]
 const JACK_REACH = 6.5 // mm from a jack's centre that still counts as on it
 const JACK_SNAP = 9 // the same for a plug being carried
 const JACK_TOP = 3 // mm above the panel: the height at which the pointer is taken to touch a jack
@@ -228,10 +236,23 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   refused.color.setRGB(0.8, 0.05, 0.04)
   refused.transparent = true
   refused.opacity = 0.45
-  // a cable made see-through so that the panel under it can be read
-  const faint = material.clone()
-  faint.transparent = true
-  faint.opacity = GHOST_OPACITY
+  // each colour's two looks: solid, and see-through so that the panel under the cable can be read
+  const base = material.color.getHSL({ h: 0, s: 0, l: 0 }, THREE.SRGBColorSpace)
+  const purple = new THREE.Color(CABLE_PURPLE).getHSL({ h: 0, s: 0, l: 0 }, THREE.SRGBColorSpace)
+  const turn = ((purple.h - base.h + 1.5) % 1) - 0.5 // the short way round the hue circle
+  const looks = CABLE_MIX.map((t) => {
+    const solid = material.clone()
+    solid.color.setHSL(
+      (base.h + turn * t + 1) % 1,
+      base.s + (purple.s - base.s) * t,
+      base.l + (purple.l - base.l) * t,
+      THREE.SRGBColorSpace
+    )
+    const faint = solid.clone()
+    faint.transparent = true
+    faint.opacity = GHOST_OPACITY
+    return { solid, faint }
+  })
   const jacks: Jack[] = bores.map((bore) => ({
     id: bore.userData.jack,
     dir: bore.userData.dir,
@@ -263,7 +284,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     return nearest
   }
 
-  const part = (geometry: THREE.BufferGeometry) => {
+  const part = (geometry: THREE.BufferGeometry, material: THREE.Material) => {
     const mesh = new THREE.Mesh(geometry, material)
     mesh.castShadow = mesh.receiveShadow = true
     panel.add(mesh)
@@ -287,7 +308,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   const paint = (cable: Cable, m: THREE.Material) => {
     for (const mesh of [cable.lead, ...cable.plugs]) {
       mesh.material = m
-      mesh.castShadow = m !== faint
+      mesh.castShadow = m !== looks[cable.color].faint
     }
   }
   // see-through cables: all but the one under the pointer and the one in the hand
@@ -298,7 +319,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     let changed = false
     for (const cable of cables) {
       if (cable === carried?.cable) continue
-      const look = ghost && cable !== hovered ? faint : material
+      const look = looks[cable.color][ghost && cable !== hovered ? 'faint' : 'solid']
       if (cable.lead.material !== look) {
         paint(cable, look)
         changed = true
@@ -331,17 +352,23 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
 
   /** a new cable with both its plugs at `jack`, one of them in it */
   const string = (jack: Jack): Cable => {
-    const [a, b] = [part(plugGeometry), part(plugGeometry)]
+    // the colour fewest cables have, the first of them in the list
+    const used = CABLE_MIX.map(() => 0)
+    for (const { color } of cables) used[color]++
+    const color = used.indexOf(Math.min(...used))
+    const { solid } = looks[color]
+    const [a, b] = [part(plugGeometry, solid), part(plugGeometry, solid)]
     a.position.copy(jack.position)
     b.position.copy(jack.position)
     const bend = bendRest(a.position, b.position, plugLength, new THREE.Vector3())
     const cable: Cable = {
       ends: [jack, null],
       plugs: [a, b],
-      lead: part(new THREE.BufferGeometry()),
+      lead: part(new THREE.BufferGeometry(), solid),
       curve: new THREE.CubicBezierCurve3(),
       bend: [bend, bend.clone()],
       swing: [new THREE.Vector3(), new THREE.Vector3()],
+      color,
     }
     jack.cable = cable
     cables.add(cable)
@@ -373,7 +400,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
       } else cable = string(jack)
       const from = cable.ends[1 - end]!
       carried = { cable, end, from, over: null }
-      paint(cable, material)
+      paint(cable, looks[cable.color].solid)
     },
     /**
      * Moves the carried plug under the pointer. `refused`: it is held over a jack that it may not go into;
@@ -385,7 +412,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
       const over = target && canPatch(from, target) ? target : null
       const at = over?.position ?? onPanel(ray, PLUG_HOVER)
       const refuse = !!target && !over && target !== from
-      const look = refuse ? refused : material
+      const look = refuse ? refused : looks[cable.color].solid
       const plug = cable.plugs[end]
       const changed = (!!at && !at.equals(plug.position)) || cable.lead.material !== look
       carried!.over = over
@@ -400,7 +427,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     drop() {
       const { cable, end, over } = carried!
       carried = null
-      paint(cable, material)
+      paint(cable, looks[cable.color].solid)
       if (over) {
         cable.ends[end] = over
         over.cable = cable
@@ -497,7 +524,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     dispose() {
       plugGeometry.dispose()
       refused.dispose()
-      faint.dispose()
+      for (const look of looks.flatMap(({ solid, faint }) => [solid, faint])) look.dispose()
     },
   }
 }

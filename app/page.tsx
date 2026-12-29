@@ -478,6 +478,20 @@ export default function LAMBApp() {
     if (to === '3d') setShown3d(true)
     else leaving.current = window.setTimeout(() => setShown3d(false), LEAVE_MS)
   }, [])
+  // F faces the panel, like the icon in the header
+  const { faceOn } = hardware
+  useEffect(() => {
+    if (view !== '3d') return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyF' || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return
+      // not while typing (e.g. preset name)
+      const el = document.activeElement
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return
+      faceOn()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [view, faceOn])
   const copyLink = useCallback(() => {
     if (view === '3d') navigator.clipboard?.writeText(hardware.link())
     else copyPresetUrl()
@@ -610,7 +624,7 @@ export default function LAMBApp() {
                 <div className={cn(styles.copySnackbar, { [styles.active]: linkCopied })}>
                   link copied to clipboard!
                 </div>
-                <button className={styles.viewToggle} title="Face the panel" onClick={hardware.faceOn}>
+                <button className={styles.viewToggle} title="Face the panel (F)" onClick={faceOn}>
                   <svg
                     width={24}
                     height={21}

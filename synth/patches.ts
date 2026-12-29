@@ -72,7 +72,8 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
     },
   },
   {
-    // the sequence plays all four voices, gated by LFO B's square; LFO A's triangle, at its slowest, sweeps the filter
+    // the sequence plays all four voices, gated by LFO B's square; LFO A's triangle, at its slowest, sweeps the
+    // filter and envelope C goes to the delay's CV
     id: 'factory-little-mountain',
     name: 'Little Mountain',
     patch: {
@@ -104,14 +105,15 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         sub_a: 0.303,
         sub_c: 0.356,
         scale: 0.326,
-        env_rel: 0.46,
+        env_atk: 0.725,
+        env_rel: 0.371,
         dist_cv_amt: 1,
         lpf_cv_amt: 0.695,
         dly_cv_amt: 1,
         drive: 0.75,
         lpf: 0.651,
         reso: 0.572,
-        delay: 0.882,
+        delay: 0.796,
         time: 0.915,
         fb: 0.839,
         volume: 0.682,
@@ -132,6 +134,7 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         ['mult_4', 'vco_c_freq'],
         ['lfo_a_tri', 'lpf_cv'],
         ['lfo_b_sq', 'seq_gate_in'],
+        ['env_c', 'dly_cv'],
       ],
     },
   },

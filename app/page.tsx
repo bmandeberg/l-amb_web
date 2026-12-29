@@ -599,8 +599,7 @@ export default function LAMBApp() {
               '--leave-time': LEAVE_MS + 'ms',
             } as CSS
           }>
-          {/* the hardware has no power switch: the first touch of it starts the sound */}
-          <div className={styles.hardwareModel} onPointerDownCapture={initialized ? undefined : playStop}>
+          <div className={styles.hardwareModel}>
             <ModelViewer
               handle={hardware.attach}
               onControl={hardware.onControl}

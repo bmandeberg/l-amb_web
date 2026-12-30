@@ -195,7 +195,7 @@ type Cable = {
 // saturation and lightness each go straight across, so the ones between stay as strong as the two ends). The
 // order sets neighbours apart. A new cable takes the one fewest cables have, so that no two match until there
 // are more cables than colours.
-const CABLE_PURPLE = '#7434d8'
+const CABLE_PURPLE = '#9250e8'
 const CABLE_MIX = [0, 4 / 7, 2 / 7, 6 / 7, 1 / 7, 5 / 7, 3 / 7, 1]
 const JACK_REACH = 6.5 // mm from a jack's centre that still counts as on it
 const JACK_SNAP = 9 // the same for a plug being carried

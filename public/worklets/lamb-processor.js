@@ -85,6 +85,11 @@ const SCALE_HZ = SCALES.map((steps) => {
   return hz
 })
 const WAVE_TRIM = [1, 0.71, 0.5] // triangle, saw, square: about equally loud
+// The sub oscillator is added under its voice at full level. Its peaks stack on the voice's by this much of
+// the sub's level (a square's land together, a triangle's and a saw's half way), and a sum that would pass
+// full scale is bent back under it; SUB_TOP is the tallest sum the bend takes before it flattens.
+const SUB_REACH = [0.5, 0.5, 1]
+const SUB_TOP = 1.5
 
 // ---- faders: two exponential VCAs each, complementary in dB, 35 dB between a side fully up and fully down
 const FADER_GAIN = 1.2
@@ -536,13 +541,22 @@ class LambProcessor extends AudioWorkletProcessor {
         voice.gbNow += (voice.gb - voice.gbNow) * ease
         voice.subNow += (voice.sub - voice.subNow) * ease
         const p = voice.phase >= 1 ? voice.phase - 1 : voice.phase
-        const half = voice.phase / 2 // the sub: the same wave an octave down, locked to it
-        const main = voice.gaNow * wave(voice.a, p, voice.dt) + voice.gbNow * wave(voice.b, p, voice.dt)
-        const sub =
-          voice.subNow > 1e-4
-            ? voice.gaNow * wave(voice.a, half, voice.dt / 2) + voice.gbNow * wave(voice.b, half, voice.dt / 2)
-            : 0
-        const s = (main + voice.subNow * sub) / (1 + 0.5 * voice.subNow)
+        let s = voice.gaNow * wave(voice.a, p, voice.dt) + voice.gbNow * wave(voice.b, p, voice.dt)
+        const subLevel = voice.subNow
+        if (subLevel > 1e-4) {
+          // the sub: the same wave an octave down, locked to it. The voice keeps its own level; only the
+          // peaks the two build together are rounded off, by a cubic that touches full scale where they top out
+          const half = voice.phase / 2
+          const sub = voice.gaNow * wave(voice.a, half, voice.dt / 2) + voice.gbNow * wave(voice.b, half, voice.dt / 2)
+          const top = clamp(
+            Math.min(voice.gaNow + voice.gbNow, 1) +
+              subLevel * (voice.gaNow * SUB_REACH[voice.a] + voice.gbNow * SUB_REACH[voice.b]),
+            1,
+            SUB_TOP
+          )
+          const x = clamp(s + subLevel * sub, -SUB_TOP, SUB_TOP)
+          s = x - ((top - 1) / (top * top * top)) * x * x * x
+        }
         if (n === 0) va = s
         else if (n === 1) vb = s
         else if (n === 2) vc = s

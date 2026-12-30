@@ -47,13 +47,14 @@ function decodePatch(encoded: string | null): HardwarePatch | null {
 }
 
 /**
- * `active`: the hardware view is the one shown and heard. `rehydrateTree`: makes the tree view read its patch again
- * (after this has rewritten it).
+ * `active`: the hardware view is the one shown and heard. `volume`: the page's volume knob. `rehydrateTree`: makes
+ * the tree view read its patch again (after this has rewritten it).
  */
 export default function useHardware(
   initialized: boolean,
   playing: boolean,
   active: boolean,
+  volume: number,
   rehydrateTree: () => void
 ) {
   const viewer = useRef<ModelViewerHandle | null>(null)
@@ -66,6 +67,8 @@ export default function useHardware(
   const patch = useRef<HardwarePatch | null>(null)
   const shown = useRef(active)
   shown.current = active
+  const loudness = useRef(volume)
+  loudness.current = volume
 
   // told when the patch has changed (the preset library, to say whether it is still the saved one)
   const listeners = useRef(new Set<() => void>())
@@ -134,6 +137,7 @@ export default function useHardware(
         engine.current = made
         made.onLeds((levels) => viewer.current?.setLeds(levels))
         if (patch.current) made.setPatch(patch.current)
+        made.setVolume(loudness.current)
         made.run(shown.current)
       })
       .catch((err) => console.error('L-AMB hardware engine failed to start', err?.name, err?.message, err?.stack))
@@ -146,6 +150,9 @@ export default function useHardware(
   useEffect(() => {
     engine.current?.run(active)
   }, [active])
+  useEffect(() => {
+    engine.current?.setVolume(volume)
+  }, [volume])
   useEffect(() => {
     if (!playing) viewer.current?.setLeds(null) // stopped: the LEDs go dark
   }, [playing])

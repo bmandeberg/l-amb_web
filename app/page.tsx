@@ -466,7 +466,7 @@ export default function LAMBApp() {
     []
   )
   const leaving = useRef(0)
-  const hardware = useHardware(initialized, playing, view === '3d', rehydratePatch)
+  const hardware = useHardware(initialized, playing, view === '3d', volume, rehydratePatch)
   const switchView = useCallback((to: View) => {
     // the address says which view; a sound it carried (?preset=, ?hw=) has been taken in by now, and would
     // override what is carried between the views if it stayed
@@ -559,6 +559,12 @@ export default function LAMBApp() {
 
   // the parts of the header that both views show
   const logo = <Image src="/logotype.png" alt="L-AMB Logo" width={289.36} height={40} />
+  // one volume for both views
+  const volumeKnob = (
+    <div className={styles.globalKnob}>
+      <LinearKnob min={0} max={1} value={volume} onChange={updateVolume} strokeColor={secondaryColor} label="Volume" />
+    </div>
+  )
   const playStopButton = (
     <Image
       className={styles.playStopButton}
@@ -615,7 +621,8 @@ export default function LAMBApp() {
               <div className={styles.headerLeft}>
                 {logo}
                 {playStopButton}
-                <div className={cn(styles.globalControls, styles.hardwarePresets, { [styles.active]: playing })}>
+                <div className={cn(styles.globalControls, { [styles.active]: playing })}>
+                  {volumeKnob}
                   <StoredPresets store={hardware.presets} />
                 </div>
               </div>
@@ -736,16 +743,7 @@ export default function LAMBApp() {
                 {logo}
                 {playStopButton}
                 <div className={cn(styles.globalControls, { [styles.active]: open })}>
-                  <div className={styles.globalKnob}>
-                    <LinearKnob
-                      min={0}
-                      max={1}
-                      value={volume}
-                      onChange={updateVolume}
-                      strokeColor={secondaryColor}
-                      label="Volume"
-                    />
-                  </div>
+                  {volumeKnob}
                   <Presets
                     presetOptions={presetOptions}
                     activeId={activePresetId}

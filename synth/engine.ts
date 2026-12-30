@@ -6,6 +6,11 @@ import { Cable, HardwarePatch, MOMENTARY, inputsOf } from './panel'
 
 let loaded: Promise<void> | null = null
 
+// The model's output sits close to full scale, as a line-level instrument's does (the factory sounds average
+// about -8 dBFS; the tree view's about -20 with its volume knob at half). This brings it down so that the page's
+// one volume knob gives much the same loudness in either view.
+const OUTPUT_TRIM = 0.5
+
 export type HardwareEngine = Awaited<ReturnType<typeof createHardwareEngine>>
 
 export async function createHardwareEngine() {
@@ -21,6 +26,9 @@ export async function createHardwareEngine() {
   const send = (message: object) => node.port.postMessage(message)
   const setCables = (cables: Cable[]) => send({ type: 'cables', inputs: inputsOf(cables) })
   const released = Object.fromEntries([...MOMENTARY].map((id) => [id, 0]))
+  let running = false
+  let volume = 0
+  const setLevel = () => (level.gain.value = running ? OUTPUT_TRIM * volume : 0)
 
   return {
     setPatch({ controls, cables }: HardwarePatch) {
@@ -31,10 +39,16 @@ export async function createHardwareEngine() {
     setCables,
     /** SHIFT: one sequencer step by hand */
     step: () => send({ type: 'step' }),
-    /** heard and running, or silent and idle; its level is the panel's own VOLUME knob */
+    /** heard and running, or silent and idle */
     run(on: boolean) {
       send({ type: 'run', on })
-      level.gain.value = on ? 1 : 0
+      running = on
+      setLevel()
+    },
+    /** the page's volume knob, 0..1: the output level, after the panel's own VOLUME (which also sets the drive) */
+    setVolume(to: number) {
+      volume = to
+      setLevel()
     },
     /** called about 60 times a second with the LED levels (see LEDS in ./panel) */
     onLeds(listener: (levels: number[]) => void) {

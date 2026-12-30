@@ -30,6 +30,9 @@ const VCO_IDS = ABCD.map((n) => ({
   ...names(`vco_${n}`, ['f', 'freq', 'freq_amt', 'shape', 'shape_amt']),
   sub: `sub_${n}`,
 }))
+// the inputs whose jack has a switch: with nothing plugged in, each is fed by this output. The voices' FREQ CVs are
+// as NORMALS in synth/panel.ts has them.
+const NORMAL = { seq_gate_in: O.dlfo_a_out, ...Object.fromEntries(VCO_IDS.map((ids) => [ids.freq, O.seq_out_1])) }
 const STEP_IDS = Array.from({ length: 8 }, (_, i) => `step_${i + 1}`)
 const SKIP_IDS = Array.from({ length: 8 }, (_, i) => `skip_${i + 1}`)
 
@@ -316,10 +319,16 @@ class LambProcessor extends AudioWorkletProcessor {
     }
   }
 
-  /** volts at an input jack; NaN with nothing plugged in. A cable with nothing at its far end reads as `idle`. */
+  /**
+   * volts at an input jack. With nothing plugged in: what the jack is normalled to, or NaN. Any plug opens the
+   * jack's switch: a cable with nothing at its far end reads as `idle`.
+   */
   volts(jack, idle = NaN) {
     const from = this.inputs[jack]
-    if (!from) return NaN
+    if (!from) {
+      const normal = NORMAL[jack]
+      return normal === undefined ? NaN : this.out[normal]
+    }
     if (!from.length) return idle
     let sum = 0
     for (let i = 0; i < from.length; i++) sum += this.out[from[i]]
@@ -393,7 +402,7 @@ class LambProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < 4; i++) {
       const voice = this.voices[i]
       const ids = VCO_IDS[i]
-      const x = clamp(knob[ids.f] + this.cv(ids.freq, ids.freq_amt), 0, 1)
+      const x = clamp(knob[ids.f] + this.cv(ids.freq, ids.freq_amt), 0, 1) // the sequence, with nothing plugged in
       let hz = C1 * 2 ** (5 * x)
       if (scale) {
         let nearest = scale[0]
@@ -520,7 +529,7 @@ class LambProcessor extends AudioWorkletProcessor {
       }
 
       // ---- sequencer: one step per rising edge at GATE IN, which follows LFO A while nothing is plugged in
-      const gate = this.inputs.seq_gate_in ? this.volts('seq_gate_in', 0) : out[O.dlfo_a_out]
+      const gate = this.volts('seq_gate_in', 0)
       let clocks = seq.pending
       seq.pending = 0
       if (seq.gateHigh ? gate < GATE_THRESHOLD - 0.05 : gate > GATE_THRESHOLD + 0.05) {

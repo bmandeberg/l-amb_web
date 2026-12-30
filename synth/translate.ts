@@ -14,13 +14,15 @@
 //   voice 4 / 3 / 2 / 1     voice A / B / C / D
 //   LFO4                    analog LFO A
 //   sequencer clock         LFO A (as wired), or analog LFO B patched to GATE IN when it runs at its own rate
-//   mod matrix              cables: one source per destination, fanned out through the multiple
+//   mod matrix              cables: one source per destination, fanned out through the multiple. The sequence
+//                           needs none to reach a voice's pitch: it is normalled to the FREQ CV jacks, so there
+//                           the amount knob alone says how much, and a cable is another source taking its place
 //   effects                 DRIVE, LPF, RESO, DELAY, TIME, FB (no reverb on the panel)
 
 import { divMultFreq, numClockOptions } from '@/util/clock'
 import { constrain } from '@/util/math'
 import { deepEqual } from '@/util/presets'
-import { Cable, Controls, HardwarePatch, inputsOf, JACK_AT } from './panel'
+import { Cable, Controls, HardwarePatch, inputsOf, JACK_AT, NORMALS, SEQ_OUTS } from './panel'
 import { scaleAt, scaleKnob, scaleOptions } from './scales'
 
 type Tree = Record<string, unknown>
@@ -75,7 +77,7 @@ const SOURCE_JACKS = (auxTriangle: boolean) => [
   ['dlfo_a_out'],
   ['dlfo_b_out'],
   ['dlfo_c_out'],
-  ['seq_out_1', 'seq_out_2'],
+  SEQ_OUTS,
   [auxTriangle ? 'lfo_a_tri' : 'lfo_a_sq'],
 ]
 const SOURCE_OF: Record<string, number> = {
@@ -142,6 +144,8 @@ function modCables(tree: Tree): { cables: Cable[]; amounts: Controls } {
   const cables: Cable[] = []
   const amounts: Controls = {}
   const matrix = get(tree, 'modMatrix') as number[][] | undefined
+  // the sequence is at a voice's FREQ CV with no cable: only that amount at its centre keeps it out
+  for (const jack in NORMALS) amounts[`${jack}_amt`] = 0.5
   if (!matrix || get(tree, 'modOff')) return { cables, amounts }
   // an input takes one cable: each destination keeps its strongest source
   const wanted: { jack: string; weight: number }[][] = [[], [], [], [], []]
@@ -150,7 +154,7 @@ function modCables(tree: Tree): { cables: Cable[]; amounts: Controls } {
     const source = row.reduce((best, w, s) => (w > (row[best] ?? 0) ? s : best), 0)
     const weight = row[source] ?? 0
     if (weight <= 0) return
-    wanted[source].push({ jack, weight })
+    if (source !== SOURCE_OF[NORMALS[jack]]) wanted[source].push({ jack, weight }) // normalled: no cable
     amounts[amount] = amount === ONE_WAY ? clamp01(weight) : 0.5 + clamp01(weight) / 2
   })
   // an output takes one cable too. The multiple (one jack in, three out) goes to the source that is most short.
@@ -283,7 +287,8 @@ export function hardwareToTree({ controls: c, cables }: HardwarePatch): Flat {
   }
 
   DESTINATIONS.forEach(([jack, amount], d) => {
-    const source = SOURCE_OF[inputs[jack]?.[0]]
+    // nothing plugged in: what the jack is normalled to, if anything, is there
+    const source = SOURCE_OF[inputs[jack] ? inputs[jack][0] : NORMALS[jack]]
     const weight = amount === ONE_WAY ? c[amount] : 2 * c[amount] - 1
     for (let s = 0; s < 5; s++) flat[`modMatrix.${d}.${s}`] = s === source ? clamp01(weight) : 0
   })

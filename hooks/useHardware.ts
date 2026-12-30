@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { createHardwareEngine, HardwareEngine } from '@/synth/engine'
-import { Cable, CONTROLS, DEFAULT_CONTROLS, HardwarePatch, MOMENTARY } from '@/synth/panel'
+import { Cable, CONTROLS, DEFAULT_CONTROLS, HardwarePatch, MOMENTARY, NORMALS, withoutNormalled } from '@/synth/panel'
 import { scaleKnob } from '@/synth/scales'
 import { HARDWARE_PRESETS, defaultPatch } from '@/synth/patches'
 import { carryToHardware, carryToTree } from '@/synth/translate'
@@ -26,7 +26,9 @@ const PATCH_KEY = 'hardware'
 const SYNC_KEY = 'viewSync' // both patches as they were when last brought together
 const PRESETS_KEY = 'hardwarePresets'
 const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: absent = 1
-const FORMAT = 2 // 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12
+// 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12. 3: the sequence is normalled to the
+// voices' FREQ CV jacks
+const FORMAT = 3
 type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch }
 
 const read = <T>(key: string): T | null => {
@@ -44,13 +46,30 @@ function fromFormat1(patch?: HardwarePatch | null) {
   if (controls && typeof controls.scale === 'number')
     controls.scale = scaleKnob(Math.min(7, Math.floor(controls.scale * 8)))
 }
+/**
+ * Keeps a patch from before the sequence was normalled to the voices' FREQ CV jacks sounding as it did: an amount
+ * knob with nothing plugged in below it did nothing, so it goes to its centre, and the cables that brought the
+ * sequence there are not needed
+ */
+function fromFormat2(patch?: HardwarePatch | null) {
+  if (!patch?.controls || !Array.isArray(patch.cables)) return
+  const plugged = new Set(patch.cables.flat())
+  for (const jack in NORMALS) if (!plugged.has(jack)) patch.controls[`${jack}_amt`] = 0.5
+  patch.cables = withoutNormalled(patch.cables)
+}
+/** brings a patch in format `from` up to this one */
+function fromFormat(from: number, patch?: HardwarePatch | null) {
+  if (from < 2) fromFormat1(patch)
+  if (from < 3) fromFormat2(patch)
+}
 /** brings what a visitor's browser holds from an earlier format up to this one */
 function updateStored() {
-  if (read<number>(FORMAT_KEY) === FORMAT) return
+  const format = read<number>(FORMAT_KEY) ?? 1
+  if (format === FORMAT) return
   const patch = read<HardwarePatch>(PATCH_KEY)
   const sync = read<Sync>(SYNC_KEY)
   const presets = getStoredPresets<HardwarePatch>(PRESETS_KEY)
-  for (const old of [patch, sync?.hardware, ...presets.map((preset) => preset?.patch)]) fromFormat1(old)
+  for (const old of [patch, sync?.hardware, ...presets.map((preset) => preset?.patch)]) fromFormat(format, old)
   if (patch) write(PATCH_KEY, patch)
   if (sync) write(SYNC_KEY, sync)
   if (presets.length) setStoredPresets(PRESETS_KEY, presets) // an absent library stays absent: it is yet to be seeded
@@ -67,14 +86,14 @@ function decodePatch(encoded: string | null): HardwarePatch | null {
   if (!encoded) return null
   try {
     const { v, c, k } = JSON.parse(atob(encoded))
-    if ((v !== 1 && v !== FORMAT) || !Array.isArray(c) || !Array.isArray(k)) return null
+    if (!Number.isInteger(v) || v < 1 || v > FORMAT || !Array.isArray(c) || !Array.isArray(k)) return null
     const controls = { ...DEFAULT_CONTROLS }
     LINKED.forEach((id, i) => typeof c[i] === 'number' && (controls[id] = constrain(c[i], 0, 1)))
     const patch = {
       controls,
       cables: k.filter((pair) => Array.isArray(pair) && pair.length === 2).map(([a, b]) => [`${a}`, `${b}`] as Cable),
     }
-    if (v === 1) fromFormat1(patch)
+    fromFormat(v, patch)
     return patch
   } catch {
     return null

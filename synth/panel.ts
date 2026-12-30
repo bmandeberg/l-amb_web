@@ -180,6 +180,11 @@ export const JACK_AT: Record<string, [x: number, z: number]> = {
 /** the four MULT jacks are one passive multiple */
 export const isMult = (jack: string) => jack.startsWith('mult_')
 
+/** the sequencer's two outputs: the one signal, at two jacks */
+export const SEQ_OUTS = ['seq_out_1', 'seq_out_2']
+/** the CV inputs that are fed by an output while nothing is plugged into them (a switch on the jack), and that output */
+export const NORMALS: Record<string, string> = Object.fromEntries(ABCD.map((n) => [`vco_${n}_freq`, SEQ_OUTS[0]]))
+
 /**
  * What drives each plugged input: for every input jack with a cable in it, the outputs it is joined to, directly
  * or through the multiple. A cable whose far end reaches no output gives an empty list.
@@ -202,4 +207,18 @@ export function inputsOf(cables: Cable[]): Record<string, string[]> {
       inputs[jack] = isMult(other) ? [...intoMult] : OUTPUT_JACKS.has(other) ? [other] : []
     }
   return inputs
+}
+
+/** `cables` without those that only take an output to where it is normalled, and what fed them alone */
+export function withoutNormalled(cables: Cable[]): Cable[] {
+  const inputs = inputsOf(cables)
+  const signal = (jack: string) => (SEQ_OUTS.includes(jack) ? SEQ_OUTS[0] : jack)
+  const normalled = new Set(Object.values(NORMALS))
+  const needless = (jack: string) =>
+    jack in NORMALS && !!inputs[jack]?.length && inputs[jack].every((from) => signal(from) === NORMALS[jack])
+  const kept = cables.filter((cable) => !cable.some(needless))
+  // a multiple that nothing is taken from any more: what was normalled need not be fed into it
+  const isInput = (jack: string) => !isMult(jack) && !OUTPUT_JACKS.has(jack)
+  if (kept.length === cables.length || kept.some((cable) => cable.some(isMult) && cable.some(isInput))) return kept
+  return kept.filter((cable) => !(cable.some(isMult) && cable.some((jack) => normalled.has(signal(jack)))))
 }

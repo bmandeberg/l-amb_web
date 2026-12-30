@@ -6,7 +6,7 @@ import { DEFAULT_CONTROLS, HardwarePatch } from './panel'
 
 export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
   {
-    // the sequence plays all four voices (out 1 straight to voice B, out 2 through the multiple to the rest),
+    // the sequence plays all four voices (it is normalled to their FREQ CV jacks: the amount knobs say how much),
     // and envelope A, fired by LFO A, opens the filter
     id: 'factory-rain-racer',
     name: 'Rain Racer',
@@ -60,15 +60,7 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         step_7: 0.66,
         step_8: 0.552,
       },
-      // the shortest leads that make these six connections
-      cables: [
-        ['seq_out_1', 'vco_b_freq'],
-        ['seq_out_2', 'mult_3'],
-        ['mult_2', 'vco_a_freq'],
-        ['mult_4', 'vco_c_freq'],
-        ['mult_1', 'vco_d_freq'],
-        ['env_a', 'lpf_cv'],
-      ],
+      cables: [['env_a', 'lpf_cv']],
     },
   },
   {
@@ -127,11 +119,6 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         step_8: 0.552,
       },
       cables: [
-        ['seq_out_2', 'mult_3'],
-        ['mult_2', 'vco_a_freq'],
-        ['mult_1', 'vco_d_freq'],
-        ['seq_out_1', 'vco_b_freq'],
-        ['mult_4', 'vco_c_freq'],
         ['lfo_a_tri', 'lpf_cv'],
         ['lfo_b_sq', 'seq_gate_in'],
         ['env_c', 'dly_cv'],
@@ -191,11 +178,6 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         step_8: 0.552,
       },
       cables: [
-        ['seq_out_1', 'vco_b_freq'],
-        ['seq_out_2', 'mult_3'],
-        ['mult_2', 'vco_a_freq'],
-        ['mult_4', 'vco_c_freq'],
-        ['mult_1', 'vco_d_freq'],
         ['lfo_b_sq', 'clock_in'],
         ['env_b', 'lpf_cv'],
         ['lfo_a_sq', 'dlfo_b_duty'],

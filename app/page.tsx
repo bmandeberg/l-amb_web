@@ -14,7 +14,8 @@ import { LFOParameters } from '@/tone/createLFO'
 import { midiNoteNumberToNoteName, noteNames } from '@/util/midi'
 import { constrain } from '@/util/math'
 import useLFO from '@/hooks/useLFO'
-import Voice, { ScaleName, scales, minPitch, maxPitch } from '@/components/Voice'
+import Voice, { minPitch, maxPitch } from '@/components/Voice'
+import { ScaleName, scaleOptions } from '@/synth/scales'
 import BinaryTree from '@/components/BinaryTree'
 import LFOScope from '@/components/LFOScope'
 import LFOControls from '@/components/LFOControls'
@@ -65,8 +66,6 @@ const lfo3Default: LFOParameters = {
   dutyCycle: initState('dutyCycle', 0.5, 'lfo3') as number,
   shape: initState('shape', true, 'lfo3') ? 1 : 0,
 }
-
-const scaleOptions = Object.keys(scales)
 
 // the 3D model of the hardware: loaded only when that view is opened
 const ModelViewer = dynamic(() => import('@/components/ModelViewer'), { ssr: false })

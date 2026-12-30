@@ -21,6 +21,7 @@ import { divMultFreq, numClockOptions } from '@/util/clock'
 import { constrain } from '@/util/math'
 import { deepEqual } from '@/util/presets'
 import { Cable, Controls, HardwarePatch, inputsOf, JACK_AT } from './panel'
+import { scaleAt, scaleKnob, scaleOptions } from './scales'
 
 type Tree = Record<string, unknown>
 type Flat = Record<string, unknown>
@@ -204,9 +205,9 @@ export function treeToHardware(tree: Tree): HardwarePatch {
     controls[`vco_${n}_shape`] = SHAPE_OF[get(tree, `${voice}.type`) as string] ?? 0.5
   }
   controls.root = clamp01(num(tree, 'transpose', 0) / 11)
-  // the panel has the seven modes; any other scale is played unquantised, at the same pitches
-  const scale = num(tree, 'scale', 7)
-  controls.scale = ((scale >= 1 && scale <= 7 ? scale : 0) + 0.5) / 8
+  // the panel has the tree's scales in the tree's order, but for the first: free where the tree has chromatic
+  const scale = Math.round(num(tree, 'scale', 7))
+  controls.scale = scaleKnob(scale >= 0 && scale < scaleOptions.length ? scale : 0)
   controls.lfo_a_rate = LFO_A.toKnob(clock === 'lfo_a_sq' ? lfo1 : num(tree, 'auxLfo.freq', 0.1))
 
   for (const [key, id] of FX) controls[id] = clamp01(num(tree, `fx.${key}`, 0.5))
@@ -257,7 +258,7 @@ export function hardwareToTree({ controls: c, cables }: HardwarePatch): Flat {
     flat[`${voice}.type`] = shape < 0.25 ? 'triangle' : shape < 0.75 ? 'sawtooth' : 'pulse'
   }
   flat.transpose = Math.round(c.root * 11)
-  flat.scale = Math.min(7, Math.floor(c.scale * 8)) // free = chromatic; then the modes, in the same order
+  flat.scale = scaleAt(c.scale) // free = chromatic; then the same scales, in the same order
   flat['auxLfo.freq'] = Math.min(TREE_LFO_MAX, LFO_A.fromKnob(c.lfo_a_rate))
   const auxJacks = cables.flat().filter((jack) => jack.startsWith('lfo_a_'))
   if (auxJacks.length && auxJacks.every((jack) => jack === auxJacks[0]))

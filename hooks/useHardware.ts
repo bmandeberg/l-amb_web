@@ -3,9 +3,18 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { createHardwareEngine, HardwareEngine } from '@/synth/engine'
 import { Cable, CONTROLS, DEFAULT_CONTROLS, HardwarePatch, MOMENTARY } from '@/synth/panel'
+import { scaleKnob } from '@/synth/scales'
 import { HARDWARE_PRESETS, defaultPatch } from '@/synth/patches'
 import { carryToHardware, carryToTree } from '@/synth/translate'
-import { deepEqual, getLivePatch, getParamFromQueryString, PresetStore, setLivePatch } from '@/util/presets'
+import {
+  deepEqual,
+  getLivePatch,
+  getParamFromQueryString,
+  getStoredPresets,
+  PresetStore,
+  setLivePatch,
+  setStoredPresets,
+} from '@/util/presets'
 import { constrain } from '@/util/math'
 import type { ModelViewerHandle } from '@/components/ModelViewer'
 
@@ -15,6 +24,9 @@ import type { ModelViewerHandle } from '@/components/ModelViewer'
 
 const PATCH_KEY = 'hardware'
 const SYNC_KEY = 'viewSync' // both patches as they were when last brought together
+const PRESETS_KEY = 'hardwarePresets'
+const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: absent = 1
+const FORMAT = 2 // 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12
 type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch }
 
 const read = <T>(key: string): T | null => {
@@ -26,21 +38,44 @@ const read = <T>(key: string): T | null => {
 }
 const write = (key: string, value: unknown) => window.localStorage.setItem(key, JSON.stringify(value))
 
+/** moves a patch from when the SCALE knob had 8 sections to the middle of the section its scale has now */
+function fromFormat1(patch?: HardwarePatch | null) {
+  const controls = patch?.controls
+  if (controls && typeof controls.scale === 'number')
+    controls.scale = scaleKnob(Math.min(7, Math.floor(controls.scale * 8)))
+}
+/** brings what a visitor's browser holds from an earlier format up to this one */
+function updateStored() {
+  if (read<number>(FORMAT_KEY) === FORMAT) return
+  const patch = read<HardwarePatch>(PATCH_KEY)
+  const sync = read<Sync>(SYNC_KEY)
+  const presets = getStoredPresets<HardwarePatch>(PRESETS_KEY)
+  for (const old of [patch, sync?.hardware, ...presets.map((preset) => preset?.patch)]) fromFormat1(old)
+  if (patch) write(PATCH_KEY, patch)
+  if (sync) write(SYNC_KEY, sync)
+  if (presets.length) setStoredPresets(PRESETS_KEY, presets) // an absent library stays absent: it is yet to be seeded
+  write(FORMAT_KEY, FORMAT)
+}
+// once, as the page loads: before anything reads what is stored
+if (typeof window !== 'undefined' && window.localStorage) updateStored()
+
 // a patch in a link: the controls in panel order, to three places, and the cables
 const LINKED = CONTROLS.map(([id]) => id).filter((id) => !MOMENTARY.has(id))
 export const encodePatch = ({ controls, cables }: HardwarePatch) =>
-  btoa(JSON.stringify({ v: 1, c: LINKED.map((id) => Math.round(controls[id] * 1000) / 1000), k: cables }))
+  btoa(JSON.stringify({ v: FORMAT, c: LINKED.map((id) => Math.round(controls[id] * 1000) / 1000), k: cables }))
 function decodePatch(encoded: string | null): HardwarePatch | null {
   if (!encoded) return null
   try {
     const { v, c, k } = JSON.parse(atob(encoded))
-    if (v !== 1 || !Array.isArray(c) || !Array.isArray(k)) return null
+    if ((v !== 1 && v !== FORMAT) || !Array.isArray(c) || !Array.isArray(k)) return null
     const controls = { ...DEFAULT_CONTROLS }
     LINKED.forEach((id, i) => typeof c[i] === 'number' && (controls[id] = constrain(c[i], 0, 1)))
-    return {
+    const patch = {
       controls,
-      cables: k.filter((pair) => Array.isArray(pair) && pair.length === 2).map(([a, b]) => [`${a}`, `${b}`]),
+      cables: k.filter((pair) => Array.isArray(pair) && pair.length === 2).map(([a, b]) => [`${a}`, `${b}`] as Cable),
     }
+    if (v === 1) fromFormat1(patch)
+    return patch
   } catch {
     return null
   }
@@ -189,7 +224,7 @@ export default function useHardware(
   /** the view's preset library, for usePresetManager */
   const presets = useMemo<PresetStore<HardwarePatch>>(
     () => ({
-      presetsKey: 'hardwarePresets',
+      presetsKey: PRESETS_KEY,
       activeKey: 'hardwareActivePreset',
       defaults: HARDWARE_PRESETS,
       linked: () => getParamFromQueryString('hw') !== null,

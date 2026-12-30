@@ -77,11 +77,15 @@ const SCALES = [
   [2, 2, 1, 2, 2, 1, 2], // mixolydian
   [2, 1, 2, 2, 1, 2, 2], // aeolian
   [1, 2, 2, 1, 2, 2, 2], // locrian
+  [2, 2, 3, 2, 3], // pentatonic
+  [2, 1, 2, 1, 2, 1, 2, 1], // diminished
+  [1, 4, 2, 3, 2], // in-sen
+  [2, 2, 2, 2, 2, 2], // whole tone
 ]
 const SCALE_HZ = SCALES.map((steps) => {
   if (!steps) return null
   const hz = []
-  for (let note = 24, i = 0; note <= 84; note += steps[i++ % 7]) hz.push(440 * 2 ** ((note - 69) / 12))
+  for (let note = 24, i = 0; note <= 84; note += steps[i++ % steps.length]) hz.push(440 * 2 ** ((note - 69) / 12))
   return hz
 })
 const WAVE_TRIM = [1, 0.71, 0.5] // triangle, saw, square: about equally loud
@@ -384,7 +388,7 @@ class LambProcessor extends AudioWorkletProcessor {
     seq.level = knob[STEP_IDS[seq.order.step]] * SEQ_OUT_VOLTS
 
     // ---- voices
-    const scale = SCALE_HZ[Math.min(7, Math.floor(target.scale * 8))]
+    const scale = SCALE_HZ[Math.min(SCALES.length - 1, Math.floor(target.scale * SCALES.length))]
     const root = Math.round(knob.root * 1100) / 100 // semitones
     for (let i = 0; i < 4; i++) {
       const voice = this.voices[i]

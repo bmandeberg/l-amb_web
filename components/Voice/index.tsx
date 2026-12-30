@@ -4,29 +4,12 @@ import { lerpHex } from '@/util/math'
 import { primaryColor, gray } from '@/app/globals'
 import { initState, updateLocalStorage } from '@/util/presets'
 import { useRehydrate } from '@/hooks/PresetContext'
+import { ScaleName, scaleOptions, scales } from '@/synth/scales'
 import styles from './index.module.css'
 
 // MIDI note 24 - 84 (C1 - C6, 32.7Hz - 8372Hz)
 export const minPitch = 24
 export const maxPitch = 84
-
-export const scales = {
-  chromatic: [1],
-  ionian: [2, 2, 1, 2, 2, 2, 1],
-  dorian: [2, 1, 2, 2, 2, 1, 2],
-  phrygian: [1, 2, 2, 2, 1, 2, 2],
-  lydian: [2, 2, 2, 1, 2, 2, 1],
-  mixolydian: [2, 2, 1, 2, 2, 1, 2],
-  aeolian: [2, 1, 2, 2, 1, 2, 2],
-  locrian: [1, 2, 2, 1, 2, 2, 2],
-  pentatonic: [2, 2, 3, 2, 3],
-  diminished: [2, 1, 2, 1, 2, 1, 2, 1],
-  insen: [1, 2, 2, 1, 2, 2],
-  whole: [2],
-}
-export type ScaleName = keyof typeof scales
-
-const scaleOptions = Object.keys(scales)
 
 // the diatonic MIDI notes available for a scale across the voice's pitch range
 function computeAvailablePitches(scale: ScaleName): number[] {

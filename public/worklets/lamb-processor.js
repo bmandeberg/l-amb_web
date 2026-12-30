@@ -98,8 +98,9 @@ const WAVE_TRIM = [1, 0.71, 0.5] // triangle, saw, square: about equally loud
 const SUB_REACH = [0.5, 0.5, 1]
 const SUB_TOP = 1.5
 
-// ---- faders: two exponential VCAs each, complementary in dB, 35 dB between a side fully up and fully down
-const FADER_GAIN = 1.2
+// ---- faders: two exponential VCAs each, complementary in dB, 35 dB between a side fully up and fully down.
+// Unity with a side fully up (28.7K on the board), so all four voices leave the chain at the level they went in.
+const FADER_GAIN = 1
 const FADER_LN_RANGE = Math.log(53)
 
 // ---- distortion

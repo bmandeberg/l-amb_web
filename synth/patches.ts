@@ -180,7 +180,7 @@ export const HARDWARE_PRESETS: Preset<HardwarePatch>[] = [
         delay: 1,
         time: 0.65,
         fb: 0.267,
-        volume: 0.576,
+        volume: 0.772,
         step_1: 0.281,
         step_2: 0.642,
         step_3: 0.53,

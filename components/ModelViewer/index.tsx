@@ -8,6 +8,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { CONTROLS, LEDS, STEP_LEDS, indexAt, nameAt, type Cable as Patched, type HardwarePatch } from '@/synth/panel'
 import isTouchDevice from '@/util/touchDevice'
+import { archHeight, leadLifts, type Run } from './clearance'
 import styles from './index.module.css'
 
 // Everything in public/model/ is written by one command from the product-render scene:
@@ -187,6 +188,8 @@ type Cable = {
   swing: [THREE.Vector3, THREE.Vector3]
   /** which of CABLE_MIX it is */
   color: number
+  /** mm that its lead's handles rest higher than they otherwise would, to clear the other leads (./clearance) */
+  lift: number
 }
 // the cables' colours run from the model's own cable pink to this purple: each is this far along the way (hue,
 // saturation and lightness each go straight across, so the ones between stay as strong as the two ends). The
@@ -216,9 +219,12 @@ const GHOST_OPACITY = 0.16 // of a see-through cable
 const canPatch = (from: Jack, to: Jack) =>
   from !== to && !to.cable && !to.closed && (from.dir === 'mult' || to.dir === 'mult' || from.dir !== to.dir)
 
-/** where the lead's handle above the plug at `from` rests: straight up, higher the further apart the plugs are */
-const bendRest = (from: THREE.Vector3, to: THREE.Vector3, plugLength: number, out: THREE.Vector3) =>
-  out.copy(from).setY(from.y + plugLength + 16 + 0.32 * from.distanceTo(to))
+/**
+ * Where the lead's handle above the plug at `from` rests: straight up, higher the further apart the plugs are, and
+ * by `lift` more (./clearance, which works the lift out from this same shape)
+ */
+const bendRest = (from: THREE.Vector3, to: THREE.Vector3, plugLength: number, lift: number, out: THREE.Vector3) =>
+  out.copy(from).setY(from.y + plugLength + archHeight(from.distanceTo(to)) + lift)
 
 /**
  * The jacks of a model and the cables between them. `bores` are the model's jack meshes (userData.jack and .dir),
@@ -304,7 +310,37 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
   const pull = new THREE.Vector3()
   /** sets `rest` to where handle i of the cable's lead comes to rest */
   const restOf = (cable: Cable, i: 0 | 1) =>
-    bendRest(cable.plugs[i].position, cable.plugs[1 - i].position, plugLength, rest)
+    bendRest(cable.plugs[i].position, cable.plugs[1 - i].position, plugLength, cable.lift, rest)
+  /**
+   * Raises the leads that would otherwise pass through another, for whenever a plug goes in or comes out; a
+   * lead with a plug out gets no lift. Returns the cables whose lead now rests somewhere else.
+   */
+  const clear = () => {
+    const plugged = [...cables].flatMap((cable) => {
+      const [a, b] = cable.ends
+      return a && b
+        ? [
+            {
+              cable,
+              run: [
+                [a.position.x, a.position.z],
+                [b.position.x, b.position.z],
+              ] as Run,
+            },
+          ]
+        : []
+    })
+    const lifts = new Map<Cable, number>()
+    leadLifts(plugged.map(({ run }) => run)).forEach((lift, i) => lifts.set(plugged[i].cable, lift))
+    return [...cables].filter((cable) => {
+      const lift = lifts.get(cable) ?? 0
+      const changed = Math.abs(cable.lift - lift) >= 0.01
+      cable.lift = lift
+      return changed
+    })
+  }
+  /** the same, and their springs take them there */
+  const clearAndSwing = () => clear().forEach((cable) => swinging.add(cable))
   const paint = (cable: Cable, m: THREE.Material) => {
     for (const mesh of [cable.lead, ...cable.plugs]) {
       mesh.material = m
@@ -360,7 +396,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
     const [a, b] = [part(plugGeometry, solid), part(plugGeometry, solid)]
     a.position.copy(jack.position)
     b.position.copy(jack.position)
-    const bend = bendRest(a.position, b.position, plugLength, new THREE.Vector3())
+    const bend = bendRest(a.position, b.position, plugLength, 0, new THREE.Vector3())
     const cable: Cable = {
       ends: [jack, null],
       plugs: [a, b],
@@ -369,6 +405,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
       bend: [bend, bend.clone()],
       swing: [new THREE.Vector3(), new THREE.Vector3()],
       color,
+      lift: 0,
     }
     jack.cable = cable
     cables.add(cable)
@@ -401,6 +438,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
       const from = cable.ends[1 - end]!
       carried = { cable, end, from, over: null }
       paint(cable, looks[cable.color].solid)
+      clearAndSwing()
     },
     /**
      * Moves the carried plug under the pointer. `refused`: it is held over a jack that it may not go into;
@@ -432,6 +470,7 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
         cable.ends[end] = over
         over.cable = cable
       } else remove(cable)
+      clearAndSwing()
       dress()
     },
     /** see-through cables on or off; true if there is something new to draw */
@@ -488,6 +527,10 @@ function createPatchbay(bores: THREE.Object3D[], template: THREE.Mesh) {
         cable.ends[1] = b
         b.cable = cable
         cable.plugs[1].position.copy(b.position)
+      }
+      clear()
+      // straight to rest, with no swinging
+      for (const cable of cables) {
         for (const i of [0, 1] as const) cable.bend[i].copy(restOf(cable, i))
         lay(cable)
       }

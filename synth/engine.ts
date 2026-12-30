@@ -39,6 +39,8 @@ export async function createHardwareEngine() {
     setCables,
     /** SHIFT: one sequencer step by hand */
     step: () => send({ type: 'step' }),
+    /** the sequencer back at its first step */
+    restart: () => send({ type: 'restart' }),
     /** heard and running, or silent and idle */
     run(on: boolean) {
       send({ type: 'run', on })

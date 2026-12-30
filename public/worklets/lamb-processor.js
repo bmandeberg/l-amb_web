@@ -11,6 +11,7 @@
 //               { type: 'control', id, value }               one control
 //               { type: 'cables', inputs: { jack: [output jacks] } }   what drives each plugged input
 //               { type: 'step' }                             SHIFT pressed: one sequencer step by hand
+//               { type: 'restart' }                          the sequencer goes to its first step, now
 //               { type: 'run', on }                          off: idle and silent
 // Messages out: { type: 'leds', levels: number[] }           about 60 a second, in the order of LEDS in panel.ts
 
@@ -316,7 +317,10 @@ class LambProcessor extends AudioWorkletProcessor {
         this.inputs = {}
         for (const [jack, from] of Object.entries(data.inputs)) this.inputs[jack] = from.map((id) => O[id])
       } else if (data.type === 'step') this.seq.pending++
-      else if (data.type === 'run') this.running = data.on
+      else if (data.type === 'restart') {
+        this.seq.order.restart = true
+        this.seq.started = false // as at power-up: the first step plays without waiting for a clock
+      } else if (data.type === 'run') this.running = data.on
     }
   }
 

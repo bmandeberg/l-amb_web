@@ -132,7 +132,11 @@ export default function Sequencer({ setSequencerValue, initialized, lfo1Phase, p
 
   // re-apply sequencer state on preset load (existing effects push freq to the LFO)
   useRehydrate(() => {
-    setSkip(initState('skip', Array(NUM_STEPS).fill(false), 'sequencer') as boolean[])
+    const skip = initState('skip', Array(NUM_STEPS).fill(false), 'sequencer') as boolean[]
+    setSkip(skip)
+    // the sequence starts again, from the first step that is not skipped
+    setStep(Math.max(0, skip.indexOf(false)))
+    seqPhase.current = true
     setValues(initState('values', DEFAULT_SEQUENCE, 'sequencer') as number[])
     setFreeSeq(initState('freeSeq', false, 'sequencer') as boolean)
     setInternalFreq(initState('internalFreq', 1, 'sequencer') as number)

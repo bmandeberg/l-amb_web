@@ -248,7 +248,11 @@ export default function useHardware(
       defaults: HARDWARE_PRESETS,
       linked: () => getParamFromQueryString('hw') !== null,
       getPatch: () => patch.current,
-      setPatch: apply,
+      // a preset starts its sequence from the first step
+      setPatch: (next) => {
+        apply(next)
+        engine.current?.restart()
+      },
       onChange: (cb) => {
         listeners.current.add(cb)
         return () => void listeners.current.delete(cb)

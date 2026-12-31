@@ -77,7 +77,9 @@ const BG_HEIGHT = 1328 / 2
 const VOICE_VOLUME = -15
 const REVERB_DECAY = 3
 
-const VIEW_KEY = 'view' // localStorage: the view last shown
+// localStorage: the view the visitor last switched to. (Not 'view': that held the view last shown, which was the
+// tree for everyone who came before the hardware was the view the page opens on.)
+const VIEW_KEY = 'viewPicked'
 const LEAVE_MS = 450 // the hardware view's exit
 
 export default function LAMBApp() {
@@ -87,7 +89,7 @@ export default function LAMBApp() {
   const [screenSizeRatio, setScreenSizeRatio] = useState(1)
   const [showInfo, setShowInfo] = useState(false)
   const [playing, setPlaying] = useState(false)
-  // which face of the instrument is shown and heard: the tree of crossfaders, or the hardware in 3D (?view=3d)
+  // which face of the instrument is shown and heard: the hardware in 3D, or the tree of crossfaders (?view=tree)
   const [view, setView] = useState<View>('tree')
   const [modOff, setModOff] = useState<boolean>(() => initState('modOff', false) as boolean)
   const [syncLfos, setSyncLfos] = useState<boolean>(() => initState('syncLfos', false) as boolean)
@@ -348,15 +350,15 @@ export default function LAMBApp() {
 
     // run once on startup
     handleResize()
-    // the view the address asks for (by name, or by the sound it carries), or else the one last shown
+    // the view the address asks for (by name, or by the sound it carries), or else the one the visitor last
+    // switched to, or else the hardware
     const asked = getParamFromQueryString('view')
     const sound = getParamFromQueryString('hw') ? '3d' : getParamFromQueryString('preset') ? 'tree' : null
     const start = (asked === '3d' || asked === 'tree' ? asked : sound) ?? window.localStorage.getItem(VIEW_KEY)
-    if (start === '3d') {
+    if (start !== 'tree') {
       setView('3d')
       setShown3d(true)
     }
-    updateLocalParam(VIEW_KEY, start === '3d' ? '3d' : 'tree')
     setMounted(true)
 
     window.addEventListener('resize', handleResize)
@@ -469,7 +471,7 @@ export default function LAMBApp() {
   const switchView = useCallback((to: View) => {
     // the address says which view; a sound it carried (?preset=, ?hw=) has been taken in by now, and would
     // override what is carried between the views if it stayed
-    window.history.replaceState(null, '', window.location.pathname + (to === '3d' ? '?view=3d' : ''))
+    window.history.replaceState(null, '', window.location.pathname + (to === 'tree' ? '?view=tree' : ''))
     updateLocalParam(VIEW_KEY, to)
     setView(to)
     // the hardware stays up while it animates out

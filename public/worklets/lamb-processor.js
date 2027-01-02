@@ -2,8 +2,8 @@
 //
 // The L-AMB hardware, modelled from its firmware (L-AMB-STM32) and its analog board notes. One processor runs the
 // whole instrument: three digital LFOs driving a chain of three crossfaders over four voices, two analog LFOs, four
-// envelopes, an 8-step sequencer, distortion, low-pass filter, delay and FX loop, and the patch cables between their
-// jacks.
+// envelopes, an 8-step sequencer, distortion, low-pass filter and delay, and the patch cables between their jacks.
+// (The FX send and return, between the delay and the output, are left out: there is no outside effect to loop in.)
 //
 // Voltages are as on the panel: 0 V is the jack sleeve, 3 V the board's virtual ground, 6 V the rail. Audio is in
 // units of a voice at full scale (about 0.62 V on the board).
@@ -18,7 +18,7 @@
 
 const OUTPUTS = [
   'dlfo_a_out', 'dlfo_b_out', 'dlfo_c_out', 'env_a', 'env_b', 'env_c', 'env_d',
-  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2', 'fx_send',
+  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2',
 ] // prettier-ignore
 const O = Object.fromEntries(OUTPUTS.map((id, i) => [id, i]))
 const ABC = ['a', 'b', 'c']
@@ -121,10 +121,6 @@ const DELAY_MAX = 0.33 // s at the top of TIME: estimated from the timing parts,
 const DELAY_R_MAX = 373 // kohm at the top of TIME
 const DELAY_FEEDBACK = 1.15 // at the top of FB: it runs away over the last tenth of the knob
 const DELAY_BANDWIDTH = 3200 // Hz
-
-// ---- FX loop: SEND is the audio after the delay, RETURN the way back in to the output filter
-const FX_VOLTS = 0.62 // at SEND for a voice at full scale, swinging about 0 V: it leaves through a capacitor
-const FX_RETURN_CORNER = 2 // Hz: RETURN comes in through a capacitor too, so only what moves is heard
 
 const frac = (x) => x - Math.floor(x)
 const clamp = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x)
@@ -308,7 +304,6 @@ class LambProcessor extends AudioWorkletProcessor {
       post2: 0,
       dc: 0,
     }
-    this.fxDc = 0 // what RETURN's capacitor holds back
     this.final = new LowPass(10600, 0.5)
     this.sinceLeds = 0
     this.ledEvery = Math.round(sampleRate / 60)
@@ -475,7 +470,6 @@ class LambProcessor extends AudioWorkletProcessor {
     const bbd = 1 - Math.exp((-2 * Math.PI * DELAY_BANDWIDTH) / sampleRate)
     const timeEase = 1 - Math.exp(-dt / 0.06)
     const dcEase = 1 - Math.exp((-2 * Math.PI * 20) / sampleRate)
-    const fxEase = 1 - Math.exp((-2 * Math.PI * FX_RETURN_CORNER) / sampleRate)
     const active = SKIP_IDS.map((id) => !target[id])
 
     for (let i = 0; i < left.length; i++) {
@@ -635,18 +629,6 @@ class LambProcessor extends AudioWorkletProcessor {
       line[delay.at] = tanh(delay.pre) // the compander and the chip's headroom
       if (++delay.at === line.length) delay.at = 0
       x += delay.wet * wet
-
-      // ---- FX loop: SEND always carries the sound. A plug in RETURN opens the jack's switch, and what the cable
-      // brings is heard in its place: the sound again if it comes from SEND, nothing if its far end is free
-      out[O.fx_send] = FX_VOLTS * x
-      const returned = this.inputs.fx_return
-      if (returned) {
-        let v = 0
-        for (let n = 0; n < returned.length; n++) v += out[returned[n]]
-        if (returned.length) v /= returned.length
-        this.fxDc += (v - this.fxDc) * fxEase
-        x = (v - this.fxDc) / FX_VOLTS
-      }
 
       left[i] = tanh(0.6 * this.final.run(x))
 

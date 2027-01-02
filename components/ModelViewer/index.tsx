@@ -176,8 +176,9 @@ function spillTexture() {
 // the panel's surface.
 /** `id`: the jack's name on the board; `closed`: not for patching here */
 type Jack = { id: string; dir: 'in' | 'out' | 'mult'; position: THREE.Vector3; cable: Cable | null; closed: boolean }
-// the line inputs (the global one and one per voice) take outside audio, which the site has none of
-const CLOSED_JACKS = new Set(['line_in', 'in_1', 'in_2', 'in_3', 'in_4'])
+// the line inputs (the global one and one per voice) take outside audio, which the site has none of; the FX send
+// and return are for an outside effect, which it has none of either
+const CLOSED_JACKS = new Set(['line_in', 'in_1', 'in_2', 'in_3', 'in_4', 'fx_send', 'fx_return'])
 /** `bend`: the lead's two bezier handles, which swing after the plugs on springs; `swing`: their velocities */
 type Cable = {
   ends: [Jack | null, Jack | null]

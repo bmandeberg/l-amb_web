@@ -160,7 +160,7 @@ export const DEFAULT_CONTROLS: Controls = {
 // ---------------------------------------------------------------- jacks
 export const OUTPUT_JACKS = new Set([
   'dlfo_a_out', 'dlfo_b_out', 'dlfo_c_out', 'env_a', 'env_b', 'env_c', 'env_d',
-  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2', 'fx_send',
+  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2',
 ]) // prettier-ignore
 /** where each jack sits on the panel, in mm, for measuring cables: as public/model/l-amb.glb has them */
 export const JACK_AT: Record<string, [x: number, z: number]> = {
@@ -179,7 +179,7 @@ export const JACK_AT: Record<string, [x: number, z: number]> = {
 } // prettier-ignore
 /**
  * the two MULT jacks are joined: what goes into one comes out of the other. (There were four, until the two at the
- * bottom right became the FX send and return: the audio after the delay, and the way back in to the output.)
+ * bottom right became the FX send and return, for an outside effect: closed to patching here.)
  */
 export const isMult = (jack: string) => jack.startsWith('mult_')
 

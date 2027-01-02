@@ -32,8 +32,8 @@ const SYNC_KEY = 'viewSync' // both patches as they were when last brought toget
 const PRESETS_KEY = 'hardwarePresets'
 const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: absent = 1
 // 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12. 3: the sequence is normalled to the
-// voices' FREQ CV jacks. 4: the two bottom-right MULT jacks are the FX send and return
-const FORMAT = 4
+// voices' FREQ CV jacks. 4: the two bottom-right MULT jacks are the FX send and return. 5: those two take no cables
+const FORMAT = 5
 /** `settled`: `tree` was taken with the tree view shown and settled, so a difference from it is the visitor's */
 type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch; settled?: boolean }
 // how long the tree view is given to finish writing its fit of a patch it was handed
@@ -80,11 +80,17 @@ function fromFormat3(patch?: HardwarePatch | null) {
     return moved.every((jack) => jack) ? [moved as Cable] : []
   })
 }
+/** the FX send and return took cables for a day: they come out */
+function fromFormat4(patch?: HardwarePatch | null) {
+  if (!patch || !Array.isArray(patch.cables)) return
+  patch.cables = patch.cables.filter((cable) => !cable.some((jack) => jack === 'fx_send' || jack === 'fx_return'))
+}
 /** brings a patch in format `from` up to this one */
 function fromFormat(from: number, patch?: HardwarePatch | null) {
   if (from < 2) fromFormat1(patch)
   if (from < 3) fromFormat2(patch)
   if (from < 4) fromFormat3(patch)
+  if (from < 5) fromFormat4(patch)
 }
 /** brings what a visitor's browser holds from an earlier format up to this one */
 function updateStored() {

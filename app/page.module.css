@@ -150,6 +150,13 @@
   color: var(--gray);
 }
 
+/* the 3D view's second knob: drawn at 0.6 of its box, it would sit twice as far from the volume knob as from the
+   presets after it */
+.reverbKnob {
+  margin-left: -18px;
+  margin-right: 4px; /* the presets stay where they were */
+}
+
 .manbergLink {
   pointer-events: all;
 }

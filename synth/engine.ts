@@ -2,31 +2,35 @@ import * as Tone from 'tone'
 import { Cable, HardwarePatch, MOMENTARY, inputsOf } from './panel'
 
 // The hardware's sound: one AudioWorklet (public/worklets/lamb-processor.js) that models the whole instrument,
-// on the same audio context as the tree view's Tone.js graph.
+// on the same audio context as the tree view's Tone.js graph, followed by the page's reverb and volume.
 
-let loaded: Promise<void> | null = null
+let loaded: Promise<unknown> | null = null
 
 // The model's output sits close to full scale, as a line-level instrument's does (the factory sounds average
 // about -8 dBFS; the tree view's about -20 with its volume knob at half). This brings it down so that the page's
 // one volume knob gives much the same loudness in either view.
 const OUTPUT_TRIM = 0.5
-// The page's reverb: not on the hardware. One amount, as the tree view has it, after the instrument's own output
-const REVERB_DECAY = 3 // s
 
 export type HardwareEngine = Awaited<ReturnType<typeof createHardwareEngine>>
 
 export async function createHardwareEngine() {
   // not Tone's addAudioWorkletModule: it loads one module per context, and the tree view's LFO has taken that
-  loaded ??= Tone.getContext().rawContext.audioWorklet.addModule('/worklets/lamb-processor.js')
+  const { audioWorklet } = Tone.getContext().rawContext
+  loaded ??= Promise.all([
+    audioWorklet.addModule('/worklets/lamb-processor.js'),
+    audioWorklet.addModule('/worklets/reverb-processor.js'),
+  ])
   await loaded
   const node = Tone.getContext().createAudioWorkletNode('lamb', {
     numberOfOutputs: 1,
     outputChannelCount: [2],
   })
   const level = new Tone.Gain(0).toDestination()
-  const reverb = new Tone.Reverb(REVERB_DECAY).connect(level)
-  reverb.wet.value = 0
+  // The page's reverb (not on the hardware): a second worklet after the instrument's own output, one knob that sets
+  // amount and decay together (public/worklets/reverb-processor.js, a port of the one in Mutable Instruments Beads)
+  const reverb = Tone.getContext().createAudioWorkletNode('page-reverb', { outputChannelCount: [2] })
   Tone.connect(node, reverb)
+  Tone.connect(reverb, level)
   const send = (message: object) => node.port.postMessage(message)
   const setCables = (cables: Cable[]) => send({ type: 'cables', inputs: inputsOf(cables) })
   const released = Object.fromEntries([...MOMENTARY].map((id) => [id, 0]))
@@ -56,8 +60,8 @@ export async function createHardwareEngine() {
       volume = to
       setLevel()
     },
-    /** the page's reverb knob, 0..1: how much of the output is the reverb's */
-    setReverb: (wet: number) => reverb.wet.rampTo(Math.min(1, Math.max(0, wet)), 0.03),
+    /** the page's reverb knob, 0..1: none, to mostly reverb with a long tail */
+    setReverb: (amount: number) => reverb.port.postMessage({ type: 'amount', value: amount }),
     /** called about 60 times a second with the LED levels (see LEDS in ./panel) */
     onLeds(listener: (levels: number[]) => void) {
       node.port.onmessage = ({ data }) => data.type === 'leds' && listener(data.levels)
@@ -65,7 +69,7 @@ export async function createHardwareEngine() {
     dispose() {
       node.port.onmessage = null
       node.disconnect()
-      reverb.dispose()
+      reverb.disconnect()
       level.dispose()
     },
   }

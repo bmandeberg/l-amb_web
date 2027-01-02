@@ -14,13 +14,18 @@ import {
   PresetStore,
   setLivePatch,
   setStoredPresets,
+  WRITE_DELAY_MS,
 } from '@/util/presets'
 import { constrain } from '@/util/math'
 import type { ModelViewerHandle } from '@/components/ModelViewer'
 
 // The hardware view's state: its patch (knob positions and cables), kept in localStorage beside the tree view's,
-// and its sound engine. Entering the view carries across what changed in the tree view meanwhile, leaving it
+// and its sound engine. Entering the view carries across what was changed in the tree view meanwhile, leaving it
 // carries the other way (synth/translate.ts).
+//
+// Only the visitor's changes count. The tree also rewrites its own patch a little after it is handed one (its fit
+// of what the hardware says), so its patch is compared with one taken once the tree view has been shown and has
+// settled; until then there is nothing to carry, and the hardware's patch is shown exactly as it was left.
 
 const PATCH_KEY = 'hardware'
 const SYNC_KEY = 'viewSync' // both patches as they were when last brought together
@@ -29,7 +34,10 @@ const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: abse
 // 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12. 3: the sequence is normalled to the
 // voices' FREQ CV jacks
 const FORMAT = 3
-type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch }
+/** `settled`: `tree` was taken with the tree view shown and settled, so a difference from it is the visitor's */
+type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch; settled?: boolean }
+// how long the tree view is given to finish writing its fit of a patch it was handed
+const SETTLE_MS = WRITE_DELAY_MS + 300
 
 const read = <T>(key: string): T | null => {
   try {
@@ -151,7 +159,16 @@ export default function useHardware(
 
   // entering and leaving the view
   useEffect(() => {
-    if (!active) return
+    if (!active) {
+      // the tree view is shown (the page opened on it, or the hardware was left): once it has settled, its patch
+      // is the one to compare with when the hardware is next shown
+      if (read<Sync>(SYNC_KEY)?.settled) return
+      const settling = window.setTimeout(() => {
+        const sync = read<Sync>(SYNC_KEY)
+        if (sync) write(SYNC_KEY, { ...sync, tree: getLivePatch(), settled: true })
+      }, SETTLE_MS)
+      return () => clearTimeout(settling)
+    }
     /** puts what has changed on the hardware since `before` into the tree's patch, and returns that patch */
     const carry = (hardware: HardwarePatch, before: HardwarePatch | null) => {
       const tree = getLivePatch()
@@ -166,7 +183,8 @@ export default function useHardware(
     const stored = patch.current ?? read<HardwarePatch>(PATCH_KEY)
     const sync = read<Sync>(SYNC_KEY)
     // a first visit opens on the view's own default sound, not on the tree's
-    const hardware = linked ?? (stored ? carryToHardware(tree, sync?.tree ?? null, stored) : defaultPatch())
+    const hardware =
+      linked ?? (stored ? (sync?.settled ? carryToHardware(tree, sync.tree, stored) : stored) : defaultPatch())
     // what was changed here on a visit that ended with the page being closed, not with a switch to the tree
     if (!linked && stored && sync) tree = carry(stored, sync.hardware)
     apply(hardware)

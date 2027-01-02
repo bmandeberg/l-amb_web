@@ -30,37 +30,25 @@ export function initState(stateName: string, defaultState: unknown, parentObj?: 
   return finalState
 }
 
+/** how long a control's value waits to be stored, so that a drag is one write */
+export const WRITE_DELAY_MS = 100
 const debounces: Record<string, NodeJS.Timeout> = {}
 
 export function updateLocalStorage(stateName: string, localState: unknown, parentObj?: string, immediate?: boolean) {
   if (!hasWindow() || !window.localStorage) return
 
-  const localPreset = window.localStorage.getItem('preset')
-  if (!localPreset) {
-    const newPreset = parentObj ? { [parentObj]: { [stateName]: localState } } : { [stateName]: localState }
-    window.localStorage.setItem('preset', JSON.stringify(newPreset))
-    notifyPatchChange()
-  } else {
-    const parsedPreset = JSON.parse(localPreset)
-    if (parentObj) {
-      parsedPreset[parentObj] = parsedPreset[parentObj] || {}
-      parsedPreset[parentObj][stateName] = localState
-    } else {
-      parsedPreset[stateName] = localState
-    }
-
-    if (immediate) {
-      window.localStorage.setItem('preset', JSON.stringify(parsedPreset))
-      notifyPatchChange()
-    } else {
-      const debounceKey = parentObj ? `${parentObj}_${stateName}` : stateName
-      clearTimeout(debounces[debounceKey])
-      debounces[debounceKey] = setTimeout(() => {
-        window.localStorage.setItem('preset', JSON.stringify(parsedPreset))
-        notifyPatchChange()
-      }, 100)
-    }
+  // the patch is read when the value is written, so a write that waited does not put the rest of an old patch back
+  const store = () => {
+    const patch = getLivePatch()
+    const at = parentObj ? ((patch[parentObj] ||= {}) as Record<string, unknown>) : patch
+    at[stateName] = localState
+    writeLivePatch(patch)
   }
+
+  const debounceKey = parentObj ? `${parentObj}_${stateName}` : stateName
+  clearTimeout(debounces[debounceKey])
+  if (immediate || !window.localStorage.getItem('preset')) store()
+  else debounces[debounceKey] = setTimeout(store, WRITE_DELAY_MS)
 }
 
 export function initStateParam(stateName: string, defaultState: unknown, type?: 'string' | 'number') {
@@ -158,10 +146,16 @@ export function getLivePatch(): Record<string, unknown> {
   }
 }
 
-export function setLivePatch(patch: Record<string, unknown>) {
-  if (!hasWindow() || !window.localStorage) return
+function writeLivePatch(patch: Record<string, unknown>) {
   window.localStorage.setItem('preset', JSON.stringify(patch))
   notifyPatchChange()
+}
+
+export function setLivePatch(patch: Record<string, unknown>) {
+  if (!hasWindow() || !window.localStorage) return
+  // values still waiting to be written belong to the patch this one replaces
+  for (const key in debounces) clearTimeout(debounces[key])
+  writeLivePatch(patch)
 }
 
 export function getStoredPresets<P>(key: string): Preset<P>[] {

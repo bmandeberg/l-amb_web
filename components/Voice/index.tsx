@@ -71,7 +71,9 @@ export default function Voice({ pitch, setPitch, scale, modVal, level, index }: 
   // update pitch to be diatonic when scale or transpose changes
   useEffect(() => {
     const closestIndex = closestPitchIndex(availablePitches, pitchRef.current)
-    updateLocalPitch(closestIndex + 1)
+    // already in the scale: nothing to store (a late write here would undo a pitch the hardware view sends meanwhile)
+    if (availablePitches[closestIndex] === pitchRef.current) setLocalPitch(closestIndex + 1)
+    else updateLocalPitch(closestIndex + 1)
     updatePitch(closestIndex + 1)
   }, [availablePitches, updatePitch, updateLocalPitch])
 

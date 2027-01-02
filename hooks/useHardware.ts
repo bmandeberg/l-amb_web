@@ -32,8 +32,8 @@ const SYNC_KEY = 'viewSync' // both patches as they were when last brought toget
 const PRESETS_KEY = 'hardwarePresets'
 const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: absent = 1
 // 1: the SCALE knob had 8 sections (free and the seven modes). 2: it has 12. 3: the sequence is normalled to the
-// voices' FREQ CV jacks
-const FORMAT = 3
+// voices' FREQ CV jacks. 4: the two bottom-right MULT jacks are the FX send and return
+const FORMAT = 4
 /** `settled`: `tree` was taken with the tree view shown and settled, so a difference from it is the visitor's */
 type Sync = { tree: Record<string, unknown>; hardware: HardwarePatch; settled?: boolean }
 // how long the tree view is given to finish writing its fit of a patch it was handed
@@ -65,10 +65,26 @@ function fromFormat2(patch?: HardwarePatch | null) {
   for (const jack in NORMALS) if (!plugged.has(jack)) patch.controls[`${jack}_amt`] = 0.5
   patch.cables = withoutNormalled(patch.cables)
 }
+/**
+ * A patch from when there were four MULT jacks: two of them are now the FX send and return. Cables in those two move
+ * to the MULT jacks that are left while one is free; the rest come out
+ */
+function fromFormat3(patch?: HardwarePatch | null) {
+  if (!patch || !Array.isArray(patch.cables)) return
+  const gone = (jack: string) => jack === 'mult_3' || jack === 'mult_4'
+  const plugged = new Set(patch.cables.flat())
+  const free = ['mult_1', 'mult_2'].filter((jack) => !plugged.has(jack))
+  patch.cables = patch.cables.flatMap((cable): Cable[] => {
+    if (!cable.some(gone)) return [cable]
+    const moved = cable.map((jack) => (gone(jack) ? free.shift() : jack))
+    return moved.every((jack) => jack) ? [moved as Cable] : []
+  })
+}
 /** brings a patch in format `from` up to this one */
 function fromFormat(from: number, patch?: HardwarePatch | null) {
   if (from < 2) fromFormat1(patch)
   if (from < 3) fromFormat2(patch)
+  if (from < 4) fromFormat3(patch)
 }
 /** brings what a visitor's browser holds from an earlier format up to this one */
 function updateStored() {

@@ -160,7 +160,7 @@ export const DEFAULT_CONTROLS: Controls = {
 // ---------------------------------------------------------------- jacks
 export const OUTPUT_JACKS = new Set([
   'dlfo_a_out', 'dlfo_b_out', 'dlfo_c_out', 'env_a', 'env_b', 'env_c', 'env_d',
-  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2',
+  'lfo_a_saw', 'lfo_a_tri', 'lfo_a_sq', 'lfo_b_tri', 'lfo_b_sq', 'seq_out_1', 'seq_out_2', 'fx_send',
 ]) // prettier-ignore
 /** where each jack sits on the panel, in mm, for measuring cables: as public/model/l-amb.glb has them */
 export const JACK_AT: Record<string, [x: number, z: number]> = {
@@ -175,9 +175,12 @@ export const JACK_AT: Record<string, [x: number, z: number]> = {
   mult_1: [241.1, 116.7], dist_cv: [26.2, 150.5], lpf_cv: [65.3, 150.5], in_2: [104.4, 150.5], in_3: [143.5, 150.5],
   in_4: [182.5, 150.5], dly_cv: [221.6, 150.5],
   mult_2: [26.2, 173.1], seq_gate_in: [65.3, 173.1], seq_out_1: [104.4, 173.1], seq_out_2: [143.5, 173.1],
-  mult_3: [182.5, 173.1], mult_4: [221.6, 173.1],
+  fx_send: [182.5, 173.1], fx_return: [221.6, 173.1],
 } // prettier-ignore
-/** the four MULT jacks are one passive multiple */
+/**
+ * the two MULT jacks are joined: what goes into one comes out of the other. (There were four, until the two at the
+ * bottom right became the FX send and return: the audio after the delay, and the way back in to the output.)
+ */
 export const isMult = (jack: string) => jack.startsWith('mult_')
 
 /** the sequencer's two outputs: the one signal, at two jacks */

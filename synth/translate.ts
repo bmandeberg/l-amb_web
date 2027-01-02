@@ -101,7 +101,6 @@ const DESTINATIONS: [jack: string, amount: string][] = [
   ['dly_cv', 'dly_cv_amt'],
 ]
 const ONE_WAY = 'dly_cv_amt' // a plain attenuator; the others are attenuverters with nothing at their centre
-const MULT = ['mult_1', 'mult_2', 'mult_3', 'mult_4']
 
 const get = (tree: Tree, path: string): unknown =>
   path.split('.').reduce<unknown>((at, key) => (at as Tree | undefined)?.[key], tree)
@@ -157,24 +156,13 @@ function modCables(tree: Tree): { cables: Cable[]; amounts: Controls } {
     if (source !== SOURCE_OF[NORMALS[jack]]) wanted[source].push({ jack, weight }) // normalled: no cable
     amounts[amount] = amount === ONE_WAY ? clamp01(weight) : 0.5 + clamp01(weight) / 2
   })
-  // an output takes one cable too. The multiple (one jack in, three out) goes to the source that is most short.
+  // an output takes one cable too: a source reaches as many destinations as it has jacks, the strongest first.
+  // (The two MULT jacks only pass a signal on: they give a source no more outputs.)
   const jacks = SOURCE_JACKS(get(tree, 'auxLfo.shape') !== false)
-  const short = wanted.map((list, s) => list.length - jacks[s].length)
-  const needy = short.indexOf(Math.max(...short))
   wanted.forEach((list, s) => {
-    const outs = jacks[s]
     list.sort((a, b) => b.weight - a.weight)
-    // which output goes where, and which jacks of the multiple are used, is free: the shortest leads win
-    const inputs = list.map(({ jack }) => jack)
-    const leads =
-      s === needy && short[s] > 0
-        ? least(
-            outs.flatMap((feed) =>
-              MULT.map((into) => lead(feed, into, shortest([...without(outs, feed), ...without(MULT, into)], inputs)))
-            )
-          )
-        : shortest(outs, inputs)
-    cables.push(...leads.cables)
+    // which output goes where is free: the shortest leads win
+    cables.push(...shortest(jacks[s], list.map(({ jack }) => jack)).cables)
   })
   return { cables, amounts }
 }

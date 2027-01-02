@@ -46,7 +46,7 @@ import {
 import usePresetManager, { TREE_PRESETS } from '@/hooks/usePresetManager'
 import { PresetContext } from '@/hooks/PresetContext'
 import Presets, { StoredPresets } from '@/components/Presets'
-import useHardware from '@/hooks/useHardware'
+import useHardware, { REVERB_PARAM } from '@/hooks/useHardware'
 import styles from './page.module.css'
 
 const lfo1Default: LFOParameters = {
@@ -144,6 +144,19 @@ export default function LAMBApp() {
   const updateVolume = useCallback((volume: number) => {
     setVolume(volume)
     updateLocalParam('volume', volume)
+  }, [])
+  // the 3D view's reverb: the hardware has none, so it is the page's, like the volume, and not part of a patch.
+  // A link to a hardware sound says how much it had (none, if it does not say)
+  const [hardwareReverb, setHardwareReverb] = useState<number>(() => {
+    if (getParamFromQueryString('hw') === null) return initStateParam('hardwareReverb', 0, 'number') as number
+    const linked = Number(getParamFromQueryString(REVERB_PARAM))
+    const wet = linked >= 0 && linked <= 1 ? linked : 0
+    updateLocalParam('hardwareReverb', wet)
+    return wet
+  })
+  const updateHardwareReverb = useCallback((wet: number) => {
+    setHardwareReverb(wet)
+    updateLocalParam('hardwareReverb', wet)
   }, [])
   // only the view that is shown is heard
   useEffect(() => {
@@ -467,7 +480,7 @@ export default function LAMBApp() {
     []
   )
   const leaving = useRef(0)
-  const hardware = useHardware(initialized, playing, view === '3d', volume, rehydratePatch)
+  const hardware = useHardware(initialized, playing, view === '3d', volume, hardwareReverb, rehydratePatch)
   const switchView = useCallback((to: View) => {
     // the address says which view; a sound it carried (?preset=, ?hw=) has been taken in by now, and would
     // override what is carried between the views if it stayed
@@ -624,6 +637,16 @@ export default function LAMBApp() {
                 {playStopButton}
                 <div className={cn(styles.globalControls, { [styles.active]: playing })}>
                   {volumeKnob}
+                  <div className={styles.globalKnob}>
+                    <LinearKnob
+                      min={0}
+                      max={1}
+                      value={hardwareReverb}
+                      onChange={updateHardwareReverb}
+                      strokeColor={secondaryColor}
+                      label="Reverb"
+                    />
+                  </div>
                   <StoredPresets store={hardware.presets} />
                 </div>
               </div>

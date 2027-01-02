@@ -28,6 +28,8 @@ import type { ModelViewerHandle } from '@/components/ModelViewer'
 // settled; until then there is nothing to carry, and the hardware's patch is shown exactly as it was left.
 
 const PATCH_KEY = 'hardware'
+/** in a link to a sound: the page's reverb for this view, 0..1 (absent = none) */
+export const REVERB_PARAM = 'verb'
 const SYNC_KEY = 'viewSync' // both patches as they were when last brought together
 const PRESETS_KEY = 'hardwarePresets'
 const FORMAT_KEY = 'hardwareFormat' // what the stored knob positions mean: absent = 1
@@ -131,14 +133,16 @@ function decodePatch(encoded: string | null): HardwarePatch | null {
 }
 
 /**
- * `active`: the hardware view is the one shown and heard. `volume`: the page's volume knob. `rehydrateTree`: makes
- * the tree view read its patch again (after this has rewritten it).
+ * `active`: the hardware view is the one shown and heard. `volume`: the page's volume knob. `reverb`: the page's
+ * reverb knob for this view (not part of the patch: the hardware has none). `rehydrateTree`: makes the tree view read
+ * its patch again (after this has rewritten it).
  */
 export default function useHardware(
   initialized: boolean,
   playing: boolean,
   active: boolean,
   volume: number,
+  reverb: number,
   rehydrateTree: () => void
 ) {
   const viewer = useRef<ModelViewerHandle | null>(null)
@@ -153,6 +157,8 @@ export default function useHardware(
   shown.current = active
   const loudness = useRef(volume)
   loudness.current = volume
+  const wet = useRef(reverb)
+  wet.current = reverb
 
   // told when the patch has changed (the preset library, to say whether it is still the saved one)
   const listeners = useRef(new Set<() => void>())
@@ -232,6 +238,7 @@ export default function useHardware(
         made.onLeds((levels) => viewer.current?.setLeds(levels))
         if (patch.current) made.setPatch(patch.current)
         made.setVolume(loudness.current)
+        made.setReverb(wet.current)
         made.run(shown.current)
       })
       .catch((err) => console.error('L-AMB hardware engine failed to start', err?.name, err?.message, err?.stack))
@@ -247,6 +254,9 @@ export default function useHardware(
   useEffect(() => {
     engine.current?.setVolume(volume)
   }, [volume])
+  useEffect(() => {
+    engine.current?.setReverb(reverb)
+  }, [reverb])
   useEffect(() => {
     if (!playing) viewer.current?.setLeds(null) // stopped: the LEDs go dark
   }, [playing])
@@ -273,10 +283,10 @@ export default function useHardware(
     },
     [save]
   )
-  /** a link that opens the hardware view on this patch */
+  /** a link that opens the hardware view on this patch, with the page's reverb as it is */
   const link = useCallback(
     () =>
-      `${window.location.origin}${window.location.pathname}?view=3d${patch.current ? `&hw=${encodeURIComponent(encodePatch(patch.current))}` : ''}`,
+      `${window.location.origin}${window.location.pathname}?view=3d${patch.current ? `&hw=${encodeURIComponent(encodePatch(patch.current))}` : ''}${wet.current > 0 ? `&${REVERB_PARAM}=${Math.round(wet.current * 1000) / 1000}` : ''}`,
     []
   )
 
